@@ -11,13 +11,35 @@ android {
         applicationId = "com.d2xray.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
+    }
+
+    // Release signing is ENV-DRIVEN: CI decodes the release keystore from a
+    // secret and sets KEYSTORE_FILE / KEYSTORE_PASSWORD / KEY_ALIAS /
+    // KEY_PASSWORD for the assembleRelease run, so release APKs carry a
+    // PERMANENT signature and install as updates over older installs. With
+    // the env vars absent (local builds, JVM harness), release stays
+    // unsigned exactly as before. Never commit a keystore or a password.
+    val keystoreFile = System.getenv("KEYSTORE_FILE")
+    val hasReleaseKey = !keystoreFile.isNullOrBlank() && file(keystoreFile).exists()
+    if (hasReleaseKey) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystoreFile)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasReleaseKey) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
         }
