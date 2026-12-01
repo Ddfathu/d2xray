@@ -218,6 +218,87 @@ internal class VmessNonceCounter(iv: ByteArray) {
 }
 
 /**
+ * VMess AEAD body chunk sealer for one direction: frames plaintext as
+ * [2B BE sealed size][sealed chunk] with per-chunk counter nonces.
+ * [key16] is the direction's body key (pre-expansion; the ChaCha20 key
+ * expansion happens internally, exactly as the reference does).
+ */
+internal class VmessChunkSealer(
+    private val security: Int,
+    key16: ByteArray,
+    iv: ByteArray
+) {
+    private val dataKey: ByteArray =
+        if (security == VmessClient.SEC_CHACHA) VmessCrypto.chachaKey(key16) else key16.copyOf()
+    private val nonces = VmessNonceCounter(iv)
+
+    /** One size-prefixed sealed chunk. */
+    fun sealChunk(plain: ByteArray): ByteArray {
+        val sealed = VmessCrypto.aeadSeal(security, dataKey, nonces.next(), plain, null)
+        val out = ByteArray(2 + sealed.size)
+        out[0] = ((sealed.size ushr 8) and 0xFF).toByte()
+        out[1] = (sealed.size and 0xFF).toByte()
+        sealed.copyInto(out, 2)
+        return out
+    }
+
+    /** Stream data split into <=8192-byte plaintext chunks (TCP/mux mode). */
+    fun sealData(data: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        var off = 0
+        while (off < data.size) {
+            val n = minOf(VmessClient.MAX_CHUNK_PLAIN, data.size - off)
+            out.write(sealChunk(data.copyOfRange(off, off + n)))
+            off += n
+        }
+        return out.toByteArray()
+    }
+
+    /** The end-of-stream terminator: a sealed empty chunk (sealed size 16). */
+    fun sealTerminator(): ByteArray = sealChunk(ByteArray(0))
+}
+
+/**
+ * Streaming VMess AEAD body chunk opener for one direction: [feed] sealed
+ * bytes as they arrive; [pollChunk] returns one plaintext chunk at a time,
+ * or null when more bytes are needed — or when the terminator chunk was
+ * consumed, which is distinguishable via [terminated].
+ */
+internal class VmessChunkOpener(
+    private val security: Int,
+    key16: ByteArray,
+    iv: ByteArray
+) {
+    private val dataKey: ByteArray =
+        if (security == VmessClient.SEC_CHACHA) VmessCrypto.chachaKey(key16) else key16.copyOf()
+    private val nonces = VmessNonceCounter(iv)
+    private var buf = ByteArray(0)
+
+    var terminated: Boolean = false
+        private set
+
+    fun feed(data: ByteArray) {
+        if (data.isNotEmpty()) buf += data
+    }
+
+    fun pollChunk(): ByteArray? {
+        if (terminated) return null
+        if (buf.size < 2) return null
+        val size = ((buf[0].toInt() and 0xFF) shl 8) or (buf[1].toInt() and 0xFF)
+        if (size < 16) throw IOException("VMess chunk size too small: $size")
+        if (buf.size < 2 + size) return null
+        val sealed = buf.copyOfRange(2, 2 + size)
+        buf = buf.copyOfRange(2 + size, buf.size)
+        val plain = VmessCrypto.aeadOpen(security, dataKey, nonces.next(), sealed, null)
+        if (size == 16) { // sealed empty chunk = terminator
+            terminated = true
+            return null
+        }
+        return plain
+    }
+}
+
+/**
  * VMess AEAD client (protocol written from scratch, Xray VMess AEAD format):
  *
  *   request = AuthID(16) | sealedLen(18) | connNonce(8) | sealedHeader
@@ -225,12 +306,17 @@ internal class VmessNonceCounter(iv: ByteArray) {
  *                          timestamp(8 BE) | random(4) | CRC32(first 12)(4 BE) )
  *   header payload = version(1)=1 | bodyIV(16) | bodyKey(16) | respByte(1) |
  *                    option(1)=0x01 (chunk stream) | padLen<<4|security(1) |
- *                    reserved(1)=0 | command(1)=1 TCP / 2 UDP | port(2 BE) |
- *                    address | padding(0) | FNV-1a32(4 BE)
+ *                    reserved(1)=0 | command(1)=1 TCP / 2 UDP / 3 Mux |
+ *                    port(2 BE) | address | padding(0) | FNV-1a32(4 BE)
+ *                    — for command 3 (Mux) the port/address block is OMITTED
+ *                    entirely and the decrypted body stream carries standard
+ *                    Mux.Cool frames instead (see MuxClient.overVmess).
  *   body    = chunks of [ size(2 BE) | AEAD(chunk) ] where size counts the
  *             sealed chunk (plaintext + 16-byte tag); a size-16 chunk (sealed
  *             empty) is the end-of-stream terminator. Chunk plaintext is
- *             capped at 8192 bytes.
+ *             capped at 8192 bytes. The chunk codec lives in
+ *             [VmessChunkSealer] / [VmessChunkOpener] so it can be reused
+ *             (and tested) independently of the transport.
  *   response header is sealed with keys derived from
  *             SHA256(bodyKey)[0..16] / SHA256(bodyIV)[0..16]; its first
  *             payload byte must echo the respByte sent in the request.
@@ -245,15 +331,14 @@ class VmessClient(private val profile: Profile) {
     private var udpMode = false
     private var security = SEC_AES_GCM
 
-    // Request direction.
-    private var reqDataKey: ByteArray? = null
-    private var reqNonces: VmessNonceCounter? = null
+    // Request direction chunk codec.
+    private var reqSealer: VmessChunkSealer? = null
 
-    // Response direction.
+    // Response direction: keys for the sealed response header, plus the
+    // body chunk opener.
     private var respBodyKey: ByteArray? = null
     private var respBodyIV: ByteArray? = null
-    private var respDataKey: ByteArray? = null
-    private var respNonces: VmessNonceCounter? = null
+    private var respOpener: VmessChunkOpener? = null
     private var respHeaderParsed = false
     private var expectedRespByte: Byte = 0
     private var streamEnded = false
@@ -262,14 +347,22 @@ class VmessClient(private val profile: Profile) {
     private val random = SecureRandom()
 
     fun openTcp(targetHost: String, targetPort: Int, firstPayload: ByteArray = ByteArray(0)) {
-        open(command = 1, targetHost = targetHost, targetPort = targetPort, firstPayload = firstPayload)
+        open(CMD_TCP, targetHost, targetPort, firstPayload)
     }
 
     fun openUdp(targetHost: String, targetPort: Int) {
-        open(command = 2, targetHost = targetHost, targetPort = targetPort, firstPayload = ByteArray(0))
+        open(CMD_UDP, targetHost, targetPort, ByteArray(0))
     }
 
-    private fun open(command: Int, targetHost: String, targetPort: Int, firstPayload: ByteArray) {
+    /**
+     * Mux session (command 0x03, NO target address in the header). After
+     * this call, send()/receive() are the decrypted Mux.Cool byte stream.
+     */
+    fun openMux() {
+        open(CMD_MUX, null, 0, ByteArray(0))
+    }
+
+    private fun open(command: Int, targetHost: String?, targetPort: Int, firstPayload: ByteArray) {
         check(ws == null) { "VmessClient is already open" }
         if (profile.alterId != 0) {
             throw IllegalArgumentException("Only VMess AEAD (alterId 0) is supported, profile alterId=${profile.alterId}")
@@ -280,7 +373,7 @@ class VmessClient(private val profile: Profile) {
             "chacha20-poly1305" -> SEC_CHACHA
             else -> throw IllegalArgumentException("Unsupported VMess security '${profile.vmessSecurity}' (use auto, aes-128-gcm or chacha20-poly1305)")
         }
-        udpMode = command == 2
+        udpMode = command == CMD_UDP
 
         val uuidBytes = VlessClient.uuidToBytes(profile.credential)
         val cmdKey = VmessCrypto.cmdKey(uuidBytes)
@@ -307,25 +400,9 @@ class VmessClient(private val profile: Profile) {
         expectedRespByte = (random.nextInt(256)).toByte()
 
         // ---- Header payload ----
-        val payload = ByteArrayOutputStream()
-        payload.write(1) // version
-        payload.write(bodyIV)
-        payload.write(bodyKey)
-        payload.write(expectedRespByte.toInt())
-        payload.write(OPTION_CHUNK_STREAM)
-        payload.write(security) // paddingLen 0 << 4 | security
-        payload.write(0) // reserved
-        payload.write(command)
-        payload.write((targetPort ushr 8) and 0xFF)
-        payload.write(targetPort and 0xFF)
-        payload.write(AddrCodec.encodeVless(targetHost))
-        val payloadNoChecksum = payload.toByteArray()
-        val checksum = VmessCrypto.fnv1a32(payloadNoChecksum)
-        payload.write(((checksum ushr 24) and 0xFF).toInt())
-        payload.write(((checksum ushr 16) and 0xFF).toInt())
-        payload.write(((checksum ushr 8) and 0xFF).toInt())
-        payload.write((checksum and 0xFF).toInt())
-        val payloadBytes = payload.toByteArray()
+        val payloadBytes = buildHeaderPayload(
+            command, targetHost, targetPort, bodyIV, bodyKey, expectedRespByte, security
+        )
 
         // ---- Seal length + payload (always AES-128-GCM, AAD = authID) ----
         val lenPlain = byteArrayOf(
@@ -346,12 +423,10 @@ class VmessClient(private val profile: Profile) {
         )
 
         // ---- Direction state ----
-        reqDataKey = bodyDataKey(security, bodyKey)
-        reqNonces = VmessNonceCounter(bodyIV)
+        reqSealer = VmessChunkSealer(security, bodyKey, bodyIV)
         respBodyKey = VmessCrypto.sha256(bodyKey).copyOfRange(0, 16)
         respBodyIV = VmessCrypto.sha256(bodyIV).copyOfRange(0, 16)
-        respDataKey = bodyDataKey(security, respBodyKey!!)
-        respNonces = VmessNonceCounter(respBodyIV!!)
+        respOpener = VmessChunkOpener(security, respBodyKey!!, respBodyIV!!)
 
         val transport = newTransport()
         transport.connect()
@@ -360,16 +435,17 @@ class VmessClient(private val profile: Profile) {
         // stream gateways sniff the protocol from the first chunk.
         var first = authID + sealedLen + connNonce + sealedPayload
         if (firstPayload.isNotEmpty()) {
-            first += encodeChunks(firstPayload)
+            first += reqSealer!!.sealData(firstPayload)
         }
         transport.send(first)
     }
 
-    /** TCP mode: send stream bytes (chunked). UDP mode: send one datagram per call. */
+    /** TCP/mux mode: send stream bytes (chunked). UDP mode: send one datagram per call. */
     fun send(data: ByteArray) {
         val transport = ws ?: throw IllegalStateException("VmessClient is not open")
         if (data.isEmpty()) return // an empty chunk would be the terminator
-        transport.send(encodeChunks(data))
+        val sealer = reqSealer ?: throw IllegalStateException("VmessClient is not open")
+        transport.send(if (udpMode) sealer.sealChunk(data) else sealer.sealData(data))
     }
 
     /**
@@ -386,21 +462,29 @@ class VmessClient(private val profile: Profile) {
                 return null
             }
             respHeaderParsed = true
+            // Bytes read past the response header are already body chunks.
+            if (rxBuf.isNotEmpty()) {
+                respOpener!!.feed(rxBuf)
+                rxBuf = ByteArray(0)
+            }
         }
+        val opener = respOpener!!
         while (true) {
-            val sizeBytes = readN(transport, 2) ?: run {
+            val plain = opener.pollChunk()
+            if (plain != null) {
+                if (plain.isNotEmpty()) return plain
+                continue // defensive: a non-terminator chunk is never empty
+            }
+            if (opener.terminated) {
                 streamEnded = true
                 return null
             }
-            val size = ((sizeBytes[0].toInt() and 0xFF) shl 8) or (sizeBytes[1].toInt() and 0xFF)
-            if (size < 16) throw IOException("VMess chunk size too small: $size")
-            val sealed = readN(transport, size) ?: throw EOFException("VMess stream ended mid-chunk")
-            val plain = VmessCrypto.aeadOpen(security, respDataKey!!, respNonces!!.next(), sealed, null)
-            if (size == 16) { // sealed empty chunk = terminator
+            val msg = transport.receive()
+            if (msg == null) {
                 streamEnded = true
                 return null
             }
-            if (plain.isNotEmpty()) return plain
+            opener.feed(msg)
         }
     }
 
@@ -408,7 +492,7 @@ class VmessClient(private val profile: Profile) {
         val transport = ws
         if (transport != null && !streamEnded) {
             try {
-                transport.send(sealChunk(ByteArray(0)))
+                reqSealer?.let { transport.send(it.sealTerminator()) }
             } catch (t: Throwable) { /* best effort */ }
         }
         try { transport?.close() } catch (t: Throwable) { /* ignore */ }
@@ -416,35 +500,6 @@ class VmessClient(private val profile: Profile) {
     }
 
     // ------------------------------------------------------------------
-
-    private fun bodyDataKey(security: Int, bodyKey: ByteArray): ByteArray =
-        if (security == SEC_CHACHA) VmessCrypto.chachaKey(bodyKey) else bodyKey
-
-    /** One sealed, size-prefixed chunk. */
-    private fun sealChunk(plain: ByteArray): ByteArray {
-        val sealed = VmessCrypto.aeadSeal(security, reqDataKey!!, reqNonces!!.next(), plain, null)
-        val out = ByteArray(2 + sealed.size)
-        out[0] = ((sealed.size ushr 8) and 0xFF).toByte()
-        out[1] = (sealed.size and 0xFF).toByte()
-        sealed.copyInto(out, 2)
-        return out
-    }
-
-    private fun encodeChunks(data: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream()
-        if (udpMode) {
-            // One datagram per chunk, unsplit.
-            out.write(sealChunk(data))
-            return out.toByteArray()
-        }
-        var off = 0
-        while (off < data.size) {
-            val n = minOf(MAX_CHUNK_PLAIN, data.size - off)
-            out.write(sealChunk(data.copyOfRange(off, off + n)))
-            off += n
-        }
-        return out.toByteArray()
-    }
 
     /** Parses the sealed VMess response header. False = EOF before it. */
     private fun parseResponseHeader(transport: WsTransport): Boolean {
@@ -514,5 +569,49 @@ class VmessClient(private val profile: Profile) {
         const val SEC_CHACHA = 4
         const val OPTION_CHUNK_STREAM = 0x01
         const val MAX_CHUNK_PLAIN = 8192
+        const val CMD_TCP = 1
+        const val CMD_UDP = 2
+        const val CMD_MUX = 3
+
+        /**
+         * The plaintext VMess AEAD request header payload:
+         *   version(1) | bodyIV(16) | bodyKey(16) | respByte(1) |
+         *   option(1)=0x01 | padLen(0)<<4|security(1) | reserved(1)=0 |
+         *   command(1) | port(2 BE) | address | FNV-1a32(4 BE)
+         * For [CMD_MUX] the port/address block is omitted entirely.
+         * Internal (not private) so the JVM harness can unit-test the layout.
+         */
+        internal fun buildHeaderPayload(
+            command: Int,
+            targetHost: String?,
+            targetPort: Int,
+            bodyIV: ByteArray,
+            bodyKey: ByteArray,
+            respByte: Byte,
+            security: Int
+        ): ByteArray {
+            val payload = ByteArrayOutputStream()
+            payload.write(1) // version
+            payload.write(bodyIV)
+            payload.write(bodyKey)
+            payload.write(respByte.toInt())
+            payload.write(OPTION_CHUNK_STREAM)
+            payload.write(security) // paddingLen 0 << 4 | security
+            payload.write(0) // reserved
+            payload.write(command)
+            if (command != CMD_MUX) {
+                require(targetHost != null) { "VMess command $command needs a target address" }
+                payload.write((targetPort ushr 8) and 0xFF)
+                payload.write(targetPort and 0xFF)
+                payload.write(AddrCodec.encodeVless(targetHost))
+            }
+            val payloadNoChecksum = payload.toByteArray()
+            val checksum = VmessCrypto.fnv1a32(payloadNoChecksum)
+            payload.write(((checksum ushr 24) and 0xFF).toInt())
+            payload.write(((checksum ushr 16) and 0xFF).toInt())
+            payload.write(((checksum ushr 8) and 0xFF).toInt())
+            payload.write((checksum and 0xFF).toInt())
+            return payload.toByteArray()
+        }
     }
 }
