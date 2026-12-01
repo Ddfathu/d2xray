@@ -148,7 +148,7 @@ class D2VpnService : VpnService() {
                 ?: throw IllegalStateException("No profile selected")
             lastError = null
             if (profile.isCloudflareLb()) {
-                D2Log.add("Menghubungkan: ${profile.displayName()} (cflb/${profile.lbProtocol}, list ${profile.listUrl}${if (profile.mux && (profile.lbProtocol == "vless" || profile.lbProtocol == "vmess")) ", mux" else ""})")
+                D2Log.add("Menghubungkan: ${profile.displayName()} (cflb/${profile.lbProtocol}, list ${profile.listUrl}${if (profile.mux && (profile.lbProtocol == "vless" || profile.lbProtocol == "vmess")) ", mux" else ""}${if (!profile.lbEnabled) ", LB MATI — server manual: ${profile.lbManualHost.ifBlank { "(server pertama)" }}" else ""})")
             } else {
                 D2Log.add("Menghubungkan: ${profile.displayName()} (${profile.protocol} ${profile.address}:${profile.port}${if (profile.mux) ", mux" else ""})")
             }
