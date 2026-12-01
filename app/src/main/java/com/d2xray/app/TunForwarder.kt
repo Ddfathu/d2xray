@@ -257,6 +257,7 @@ class ProfileDialer(
 
 private const val PROTO_TCP = 6
 private const val PROTO_UDP = 17
+private const val PROTO_ICMP = 1
 
 private const val TCP_FIN = 0x01
 private const val TCP_SYN = 0x02
@@ -362,6 +363,35 @@ private fun buildTcpPacket(
     return pkt
 }
 
+/**
+ * Builds an ICMP Destination Unreachable (port unreachable) packet quoting
+ * the original packet's IP header + first 8 bytes of its payload, addressed
+ * back to the original sender as if from the original destination. Used to
+ * fast-fail UDP flows whose upstream is a black hole, so apps (Chrome/QUIC)
+ * fall back to TCP immediately instead of stalling on silence.
+ */
+private fun buildIcmpPortUnreachable(origPacket: ByteArray, ihl: Int, end: Int): ByteArray {
+    val quoteLen = minOf(ihl + 8, end)
+    val totalLen = 20 + 8 + quoteLen
+    val pkt = ByteArray(totalLen)
+    pkt[0] = 0x45
+    put16(pkt, 2, totalLen)
+    put16(pkt, 4, ipIdCounter.getAndIncrement() and 0xFFFF)
+    put16(pkt, 6, 0x4000)
+    pkt[8] = 64
+    pkt[9] = PROTO_ICMP.toByte()
+    // src = original destination, dst = original source
+    origPacket.copyInto(pkt, 12, 16, 20)
+    origPacket.copyInto(pkt, 16, 12, 16)
+    put16(pkt, 10, checksumOf(sum16(pkt, 0, 20)))
+    // ICMP: type 3 (dest unreachable), code 3 (port unreachable), then 4 unused bytes
+    pkt[20] = 3
+    pkt[21] = 3
+    origPacket.copyInto(pkt, 28, 0, quoteLen)
+    put16(pkt, 22, checksumOf(sum16(pkt, 20, totalLen - 20)))
+    return pkt
+}
+
 /** Builds a complete IPv4/UDP packet with correct checksums. */
 private fun buildUdpPacket(
     srcIp: Int, dstIp: Int, srcPort: Int, dstPort: Int, payload: ByteArray
@@ -395,8 +425,17 @@ private data class FlowKey(val srcIp: Int, val srcPort: Int, val dstIp: Int, val
 class TunForwarder(
     private val dialer: ProxyDialer,
     private val emitPacket: (ByteArray) -> Unit,
-    private val log: (String) -> Unit = {}
+    private val log: (String) -> Unit = {},
+    /**
+     * When true, non-DNS UDP is answered with an ICMP port-unreachable
+     * instead of being forwarded. For the Cloudflare Worker fleet: its UDP
+     * relay is a black hole (verified: STUN gets silence) and only port 53
+     * works (via DoH). Fast-failing makes QUIC-first apps fall back to TCP
+     * at once instead of stalling.
+     */
+    private val fastFailNonDnsUdp: Boolean = false
 ) {
+    private val udpBlockLogCount = AtomicInteger(0)
     private val tcpFlows = ConcurrentHashMap<FlowKey, TcpFlow>()
     private val udpFlows = ConcurrentHashMap<FlowKey, UdpFlow>()
     private val running = AtomicBoolean(false)
@@ -407,6 +446,7 @@ class TunForwarder(
     // then as throttled summaries — failures must never be silent, but a
     // dead server must not flood the log either).
     private val tcpDialFailureCount = AtomicInteger(0)
+    private val traceFlowCount = AtomicInteger(0)
 
     // DNS state. dnsUdpFailedDests remembers, per DNS destination
     // ("ip:port"), that UDP failed (throw or timeout) so later queries go
@@ -576,6 +616,7 @@ class TunForwarder(
             }
             val flow = TcpFlow(key, seq)
             tcpFlows[key] = flow
+            flow.trace("SYN isn=$seq")
             flow.sendSynAck()
             flow.startSession()
             return
@@ -603,6 +644,17 @@ class TunForwarder(
     }
 
     private inner class TcpFlow(val key: FlowKey, val clientIsn: Int) {
+        // v0.2.3 diagnostics: trace the first flows end-to-end (handshake,
+        // per-segment disposition, pump totals, close reason) so an on-device
+        // log shows exactly where a flow dies.
+        val traceId: Int = traceFlowCount.incrementAndGet()
+        val tracing: Boolean = traceId <= 10
+        var segCount = 0
+        var upBytes = 0
+        var downBytes = 0
+        fun trace(msg: String) {
+            if (tracing) log("TRACE#$traceId ${ipString(key.dstIp)}:${key.dstPort} $msg")
+        }
         val lock = Object()
         var clientNext: Int = clientIsn + 1 // next seq expected from the client (guarded by lock)
         val ourIsn: Int = Random.nextInt()
@@ -676,8 +728,9 @@ class TunForwarder(
             try {
                 while (true) {
                     val item = sendQueue.take()
-                    if (item === closeMarker) break
+                    if (item === closeMarker) { trace("up-pump: closeMarker (client FIN) -> closing stream"); break }
                     s.send(item)
+                    upBytes += item.size
                 }
             } catch (t: Throwable) {
                 if (!closed) {
@@ -692,9 +745,14 @@ class TunForwarder(
         /** Proxy stream -> TUN packets. */
         private fun downPump(s: DuplexStream) {
             try {
+                var chunkNo = 0
                 while (true) {
-                    val chunk = s.receive() ?: break
+                    val chunk = s.receive()
+                    if (chunk == null) { trace("down-pump: receive()=null (peer closed) downBytes=$downBytes"); break }
                     if (chunk.isEmpty()) continue
+                    chunkNo++
+                    downBytes += chunk.size
+                    if (chunkNo <= 6) trace("down chunk#$chunkNo ${chunk.size}B total=$downBytes")
                     var off = 0
                     while (off < chunk.size) {
                         val n = minOf(MSS, chunk.size - off)
@@ -731,7 +789,19 @@ class TunForwarder(
         fun onSegment(seq: Int, ack: Int, flags: Int, payload: ByteArray) {
             synchronized(lock) {
                 if (closed) return
+                if (segCount < 16) {
+                    segCount++
+                    val fl = StringBuilder()
+                    if (flags and TCP_SYN != 0) fl.append('S')
+                    if (flags and TCP_ACK != 0) fl.append('A')
+                    if (flags and TCP_PSH != 0) fl.append('P')
+                    if (flags and TCP_FIN != 0) fl.append('F')
+                    if (flags and TCP_RST != 0) fl.append('R')
+                    trace("seg#$segCount flags=$fl seqRel=${seq - clientIsn} ackRel=${ack - ourIsn} len=${payload.size} diff=${seq - clientNext} est=$established")
+                }
                 if (flags and TCP_RST != 0) {
+                    trace("RST from client -> finalizeClose")
+                
                     finalizeCloseLocked()
                     return
                 }
@@ -746,6 +816,7 @@ class TunForwarder(
                     val finSeq = seq + consumedPayload
                     if (finSeq == clientNext && !clientFin) {
                         clientFin = true
+                        trace("client FIN accepted (finSeq ok)")
                         clientNext += 1
                         sendAckLocked()
                         if (serverEof) {
@@ -840,6 +911,13 @@ class TunForwarder(
         val payload = packet.copyOfRange(ihl + 8, payloadEnd)
         val key = FlowKey(srcIp, srcPort, dstIp, dstPort)
         val isDns = dstPort == DNS_PORT
+
+        if (fastFailNonDnsUdp && !isDns) {
+            val n = udpBlockLogCount.incrementAndGet()
+            if (n <= 5) log("UDP non-DNS diblokir (fast-fail ICMP): ${ipString(dstIp)}:$dstPort — app dipaksa fallback TCP")
+            emit(buildIcmpPortUnreachable(packet, ihl, end))
+            return
+        }
 
         // DNS destination already known to be UDP-broken this session:
         // straight to DNS-over-TCP, no UDP attempt.
