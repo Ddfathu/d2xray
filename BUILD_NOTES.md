@@ -653,3 +653,172 @@ now delivered by the DEAD health tier.)
   and the dial throws after the last one; the per-entry DEAD marks in
   that situation really mean "the path via the front to this entry
   failed".
+
+# Stage 6: v0.2.0 — honest status + self-test, log screen, v2rayNG-style editor, VMess Mux, DNS hardening
+
+Driven by the user's first on-device test (POCO C75, Cloudflare LB profile,
+protocol VMess): the status said "Connected" but there was no internet and
+no way to see why; the Mux checkbox was greyed out for VMess; and the main
+screen stacked the whole Pengaturan Utama form under the connect button.
+versionName "0.2.0" / versionCode 2.
+
+## Files created
+
+- `LogActivity.kt` — dedicated log/debug screen (x-d24hu pattern): shows
+  the shared D2Log buffer, auto-refreshes every 1 s while visible, with
+  REFRESH / KE BAWAH / SALIN LOG (clipboard) / HAPUS LOG buttons, plus a
+  status + last-error header.
+- `ProfileEditActivity.kt` — v2rayNG-style form editor. Regular profiles:
+  Keterangan, Alamat, Port, UUID/Password, AlterID + Security (vmess),
+  Enkripsi "none" (vless, fixed), Flow, Transport (network fixed "ws"),
+  Host, Path, TLS toggle, SNI, ALPN, Mux toggle. Cloudflare LB profiles:
+  the Pengaturan Utama form (Protokol spinner, URL daftar server,
+  UUID/Password, Alamat dial/bug, SNI, Host, Port, Path, Mux toggle).
+  Saving validates (port range, UUID format for vless/vmess credentials)
+  and writes back into the same SharedPreferences profile store the
+  service reads; `rawLink` is cleared on a form save (dialers never read
+  it). Profile.kt needed NO new fields — `alpn` already existed.
+
+## Files changed
+
+- `D2VpnService.kt` — honest status state machine: "Menghubungkan…",
+  "Terhubung" (ONLY after the self-test passes), "Terhubung, tidak ada
+  internet" (TCP leg failed), "Terhubung, DNS gagal" (TCP OK, DNS leg
+  failed), "Gagal: <reason>", "Berhenti". Self-test runs right after the
+  forwarder starts and repeats every 45 s: through the ACTIVE dialer (the
+  same path user flows take, NOT through the TUN) it opens TCP to
+  example.com:80, sends a real HTTP GET, and requires response bytes
+  within 8 s; the DNS leg sends a hand-built wire-format A query for
+  example.com through the dialer's UDP channel to 1.1.1.1:53 and requires
+  a parseable response (ID match + QR bit) within 6 s. Results are logged
+  every run ("Tes koneksi TCP: OK (N ms[, via LB <host>], respons N byte)",
+  "Tes DNS: OK (N ms, via UDP)", or the failure with exception
+  class+message). A failed test never tears the VPN down. Builder now
+  adds a second DNS server (9.9.9.9) alongside 1.1.1.1. New companion
+  state `isActive` (connect in flight or tunnel up) for the UI toggle.
+  D2Log cap raised 200 -> 400 lines. Stop reasons are logged
+  ("VPN berhenti: <reason>").
+- `TunForwarder.kt` —
+  - `ProfileDialer` gained a log hook and dial outcome logging (successes
+    throttled, failures always, with protocol/host/target/ms or exception
+    class+message). Shared mux now covers VLESS **and VMess** (see below);
+    the VMess UDP branch gained its mux case.
+  - DNS logging: first 5 queries ("DNS query -> <server>:53 via
+    UDP|TCP"), first 3 replies, failures counted with a throttled summary
+    ("DNS gagal (N): <detail>" for N = 1..5, then every 10th).
+  - DNS-over-TCP fallback: port-53 traffic whose UDP channel open/send
+    throws, or which gets no response within ~5 s (1 s sweeper watchdog
+    over per-flow pending-query state), is retried as DNS-over-TCP
+    through the dialer's TCP path to the same server:53 with RFC 1035
+    2-byte length-prefix framing; the answer is injected as a normal UDP
+    reply packet. Per-destination memory (forwarder instance = one VPN
+    session) sends later queries to a failed destination straight to TCP;
+    late UDP replies for already-TCP-answered query IDs are dropped.
+    Engagements are logged: "DNS via TCP (UDP gagal): <server>:53".
+  - TCP flow dial failures and pump errors are logged (throttled),
+    guarded so normal teardown stays quiet.
+- `MuxClient.kt` — framing factored over an abstract opener
+  `() -> DuplexStream` with a response-prefix parameter: the VLESS
+  carrier (prefix 2, its own response header) keeps the existing public
+  constructor; `MuxClient.overVmess(profile, log)` runs the same frame
+  codec over a VmessClient opened with command 0x03 (prefix 0 — VmessClient
+  consumes its own response header). Reader-loop failures are logged via
+  the log hook instead of being swallowed.
+- `VmessClient.kt` — the AEAD body chunk codec was extracted into
+  reusable `VmessChunkSealer` / `VmessChunkOpener` classes (VmessClient
+  itself now runs on them), and `openMux()` performs the AEAD handshake
+  with command 0x03 and NO target address. `buildHeaderPayload` is
+  internal-visible for tests.
+- `LoadBalanceDialer.kt` — mux is now effective for VMess as well as
+  VLESS (still ignored for trojan); per-attempt dial logging
+  ("LB dial <host> -> <target> OK (N ms)" / "... GAGAL <class>: <msg>",
+  same for the mux session probe); new `lastSuccessfulServer` for the
+  self-test's "via LB <host>" log detail.
+- `MainActivity.kt` — rewritten slim: profile list (tap = select,
+  long-press = edit), status, CONNECT/PUTUSKAN, a prominent LIHAT LOG
+  button, EDIT PROFIL / HAPUS, link import, + TAMBAH CLOUDFLARE LB
+  (which opens the editor straight away). The Pengaturan Utama form and
+  the mux quick-toggle moved OUT of the main screen into
+  ProfileEditActivity (fixes the long-scroll screenshot issue). Profiles
+  reload in onResume so editor saves show immediately.
+- `AndroidManifest.xml` — LogActivity and ProfileEditActivity registered
+  (exported=false).
+- `app/build.gradle.kts` — versionName "0.2.0" / versionCode 2.
+  Release signing is ENV-DRIVEN: when KEYSTORE_FILE is set and the file
+  exists, a `release` signing config is created from KEYSTORE_FILE /
+  KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD and applied to the release
+  buildType, so CI builds carry a permanent signature and install as
+  updates; with the env vars absent, release stays unsigned exactly as
+  before and local/JVM workflows are unaffected. (No keystore or secret
+  values live in this repo.)
+- `jvmtest/TestMain.kt` — new Test G2 and Test I (below); header doc
+  updated.
+
+## VMess Mux (deliverable D)
+
+The user's Cloudflare script accepts VMess command 0x03 (mux) with no
+target address, then reads Mux.Cool frames from the decrypted body stream.
+d2xray now does exactly that: `VmessClient.openMux()` +
+`MuxClient.overVmess(...)`; ProfileDialer shares one MuxClient per dialer
+for vmess profiles with `profile.mux` on, and LoadBalanceDialer's pinning /
+transparent-rebuild logic applies to vmess mux the same way it already did
+to vless. Editor and LB-form Mux toggles are enabled for vless AND vmess,
+disabled for trojan.
+
+## Verification (2026-12-01)
+
+Full compile of all app sources + harness against android.jar:
+`kotlinc ... exit 0`. Full harness run saved as `jvmtest/run-stage6.log`:
+
+    153 PASS lines, 0 FAIL
+    ALL TESTS PASSED
+
+All pre-existing tests A–H pass unchanged. New evidence:
+
+    Test I1: VMess mux header — command 3, no address bytes, FNV checksum
+      PASS: mux header size is exactly 42 (no port/address block)
+      PASS: mux header command byte is 3
+      PASS: mux header option byte is chunk-stream (0x01)
+      PASS: mux header FNV-1a checksum validates
+      PASS: cmd-1 header carries port+address (38 + 2 + 1 + 1 + 11 + 4 = 57)
+      PASS: cmd-1 header command byte is 1
+      PASS: cmd-1 header FNV-1a checksum validates
+    Test I2 (AES-128-GCM): mux frames over the VMess chunk codec — two sessions, echo peer
+      PASS: session 1 echo intact
+      PASS: session 2 echo intact (no cross-talk)
+      PASS: peer saw both New targets
+      PASS: peer had no AEAD/codec error
+    Test I2 (ChaCha20-Poly1305): (same 4 checks, all PASS)
+    Test G2: DNS-over-TCP fallback — UDP channel throws, query served via TCP (fake dialer)
+        [fwd] DNS gagal (1): buka channel UDP ke 1.1.1.1:53: IOException: fake: UDP channel unavailable
+        [fwd] DNS via TCP (UDP gagal): 1.1.1.1:53
+      PASS: TCP framing is 2-byte length prefix + query
+      PASS: TCP dial went to the DNS server :53
+      PASS: UDP was attempted exactly once
+      PASS: TCP answer injected as UDP packet
+      PASS: injected payload is the DNS response
+      PASS: injected checksums valid
+      PASS: second query went straight to TCP
+      PASS: no second UDP attempt (per-destination memory)
+
+## Caveats (honest)
+
+- VMess-mux LIVE interop is verified only at framing level (Test I): the
+  header bytes and the mux-over-AEAD-chunk round-trip against a scripted
+  in-test peer. There is no live VMess-mux server in this harness, and
+  this VM cannot originate the UDP/WS traffic to test his Cloudflare
+  script end-to-end. Whether his script's mux router accepts d2xray's
+  VMess mux in production awaits the user's on-device retest — the new
+  log screen exists precisely so that retest produces evidence either way.
+- The DNS watchdog path (UDP query sent but unanswered for ~5 s) is
+  implemented and shares the same serveDnsViaTcp code as the tested
+  throw path, but Test G2 exercises the throw path + straight-to-TCP
+  memory; the timeout trigger itself is not covered by a JVM test
+  (it needs a silent-but-open UDP channel and wall-clock control).
+- The self-test, LogActivity and ProfileEditActivity are Android-runtime
+  code: they compile against android.jar (exit 0) and follow the proven
+  stage 1–5 patterns, but they cannot execute in this VM — on-device
+  verification is the user's retest.
+- The forwarder still handles DNS for ANY destination server address
+  (nothing is hard-coded to 1.1.1.1); the 9.9.9.9 builder addition only
+  widens what Android hands the TUN.
