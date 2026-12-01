@@ -98,6 +98,22 @@ class LoadBalanceDialer(
 
     fun healthOf(host: String): HostHealth = healthMap.getOrPut(host) { HostHealth() }
 
+    /** Manual mode: the user pinned one server (profile lbEnabled == false). */
+    private val manualMode: Boolean get() = !lbProfile.lbEnabled
+
+    /**
+     * The pinned server in manual mode: the list entry matching
+     * lbManualHost (or a synthesized entry when it is not in the list);
+     * null when load balancing is on.
+     */
+    private fun manualServer(): LbServer? {
+        if (!manualMode) return null
+        val want = lbProfile.lbManualHost.trim()
+        if (want.isBlank()) return servers.firstOrNull()
+        return servers.firstOrNull { it.host.equals(want, ignoreCase = true) }
+            ?: LbServer(want, 0)
+    }
+
     // ------------------------------------------------------------------
     // Concrete profiles
     // ------------------------------------------------------------------
@@ -142,6 +158,7 @@ class LoadBalanceDialer(
 
     /** Marks a host DEAD right now (dial failure, stream error, mux death). */
     private fun markFailed(host: String) {
+        if (manualMode) return
         val h = healthOf(host)
         h.state = HostHealth.STATE_DEAD
         h.lastFailureAtMs = System.currentTimeMillis()
@@ -164,9 +181,11 @@ class LoadBalanceDialer(
 
     /** A stream/channel belonging to [server] errored: host is dead, effective now. */
     private fun onStreamError(server: LbServer) {
-        val wasDead = healthOf(server.host).state == HostHealth.STATE_DEAD
-        markFailed(server.host)
-        if (!wasDead) pendingSwitchFrom = server.host
+        if (!manualMode) {
+            val wasDead = healthOf(server.host).state == HostHealth.STATE_DEAD
+            markFailed(server.host)
+            if (!wasDead) pendingSwitchFrom = server.host
+        }
         synchronized(sessionLock) {
             if (sessionServer?.host == server.host) {
                 try { sessionDialer?.close() } catch (t: Throwable) { /* ignore */ }
@@ -186,7 +205,7 @@ class LoadBalanceDialer(
     // ------------------------------------------------------------------
 
     private fun ensureProberStarted() {
-        if (!autoProbe || closed) return
+        if (!autoProbe || closed || manualMode) return
         synchronized(sessionLock) {
             if (proberThread != null || closed) return
             proberThread = Thread({
@@ -240,6 +259,7 @@ class LoadBalanceDialer(
      * ALIVE first, then UNKNOWN, then DEAD as a last resort.
      */
     private fun orderedCandidates(start: Int): List<LbServer> {
+        manualServer()?.let { return listOf(it) }
         if (servers.isEmpty()) return emptyList()
         val n = servers.size
         val s = Math.floorMod(start, n)
@@ -389,20 +409,32 @@ class LoadBalanceDialer(
 
     private fun wrapStream(server: LbServer, delegate: DuplexStream): DuplexStream {
         return object : DuplexStream {
+            // A stream that already moved data and then errors was almost
+            // certainly torn down by the app itself (RST/FIN on a speculative
+            // or finished connection closes the local socket, and the other
+            // pump's blocked receive throws "Socket closed"). Marking the
+            // host DEAD for that made servers flap mati/hidup every few
+            // seconds. Only a stream that dies with ZERO bytes moved is
+            // real evidence against the host.
+            private var bytesMoved = 0L
+
             override fun send(data: ByteArray) {
                 try {
                     delegate.send(data)
+                    bytesMoved += data.size
                 } catch (t: Throwable) {
-                    onStreamError(server)
+                    if (bytesMoved == 0L) onStreamError(server)
                     throw t
                 }
             }
 
             override fun receive(): ByteArray? {
                 try {
-                    return delegate.receive()
+                    val chunk = delegate.receive()
+                    if (chunk != null) bytesMoved += chunk.size
+                    return chunk
                 } catch (t: Throwable) {
-                    onStreamError(server)
+                    if (bytesMoved == 0L) onStreamError(server)
                     throw t
                 }
             }
@@ -413,20 +445,25 @@ class LoadBalanceDialer(
 
     private fun wrapChannel(server: LbServer, delegate: UdpChannel): UdpChannel {
         return object : UdpChannel {
+            private var datagramsMoved = 0L
+
             override fun sendTo(host: String, port: Int, data: ByteArray) {
                 try {
                     delegate.sendTo(host, port, data)
+                    datagramsMoved++
                 } catch (t: Throwable) {
-                    onStreamError(server)
+                    if (datagramsMoved == 0L) onStreamError(server)
                     throw t
                 }
             }
 
             override fun receiveFrom(): UdpDatagram? {
                 try {
-                    return delegate.receiveFrom()
+                    val d = delegate.receiveFrom()
+                    if (d != null) datagramsMoved++
+                    return d
                 } catch (t: Throwable) {
-                    onStreamError(server)
+                    if (datagramsMoved == 0L) onStreamError(server)
                     throw t
                 }
             }
