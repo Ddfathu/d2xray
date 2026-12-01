@@ -1,5 +1,6 @@
 package com.d2xray.app
 
+import java.io.IOException
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
@@ -49,30 +50,69 @@ interface ProxyDialer {
 }
 
 /** Builds the protocol clients for one [Profile]. */
-class ProfileDialer(private val profile: Profile) : ProxyDialer {
+class ProfileDialer(
+    private val profile: Profile,
+    private val log: (String) -> Unit = {}
+) : ProxyDialer {
 
     private val muxLock = Object()
     private var mux: MuxClient? = null
+    private val dialOkCount = AtomicInteger(0)
 
+    /** The shared mux connection (VLESS or VMess carrier), created lazily. */
     private fun sharedMux(): MuxClient {
         synchronized(muxLock) {
             mux?.let { return it }
-            val m = MuxClient(profile)
+            val m = when (profile.protocol) {
+                "vless" -> MuxClient(profile, log)
+                "vmess" -> MuxClient.overVmess(profile, log)
+                else -> throw IllegalArgumentException("Mux is not supported for ${profile.protocol}")
+            }
             m.connect() // throws on failure: surfaced to the caller, no fallback
             mux = m
             return m
         }
     }
 
+    private fun muxStreamAdapter(stream: MuxClient.MuxStream): DuplexStream =
+        object : DuplexStream {
+            override fun send(data: ByteArray) = stream.send(data)
+            override fun receive(): ByteArray? = stream.receive()
+            override fun close() = stream.close()
+        }
+
+    private fun muxUdpChannelAdapter(): UdpChannel {
+        val session = sharedMux().openUdpSession()
+        return object : UdpChannel {
+            override fun sendTo(host: String, port: Int, data: ByteArray) =
+                session.sendTo(host, port, data)
+            override fun receiveFrom(): UdpDatagram? =
+                session.receiveFrom()?.let { UdpDatagram(it.host, it.port, it.data) }
+            override fun close() = session.close()
+        }
+    }
+
     override fun openTcp(host: String, port: Int): DuplexStream {
+        val started = System.nanoTime()
+        try {
+            val stream = openTcpInner(host, port)
+            val ms = (System.nanoTime() - started) / 1_000_000
+            val n = dialOkCount.incrementAndGet()
+            if (n <= 3 || n % 50 == 0) {
+                val muxNote = if (profile.mux && (profile.protocol == "vless" || profile.protocol == "vmess")) "+mux" else ""
+                log("Dial OK: ${profile.protocol}$muxNote ke $host:$port via ${profile.address}:${profile.port} ($ms ms)")
+            }
+            return stream
+        } catch (t: Throwable) {
+            log("Dial GAGAL: ${profile.protocol} ke $host:$port via ${profile.address}:${profile.port} — ${t.javaClass.simpleName}: ${t.message}")
+            throw t
+        }
+    }
+
+    private fun openTcpInner(host: String, port: Int): DuplexStream {
         return when (profile.protocol) {
             "vless" -> if (profile.mux) {
-                val stream = sharedMux().openStream(host, port)
-                object : DuplexStream {
-                    override fun send(data: ByteArray) = stream.send(data)
-                    override fun receive(): ByteArray? = stream.receive()
-                    override fun close() = stream.close()
-                }
+                muxStreamAdapter(sharedMux().openStream(host, port))
             } else {
                 val client = VlessClient(profile)
                 client.openTcp(host, port)
@@ -82,7 +122,9 @@ class ProfileDialer(private val profile: Profile) : ProxyDialer {
                     override fun close() = client.close()
                 }
             }
-            "vmess" -> {
+            "vmess" -> if (profile.mux) {
+                muxStreamAdapter(sharedMux().openStream(host, port))
+            } else {
                 val client = VmessClient(profile)
                 client.openTcp(host, port)
                 object : DuplexStream {
@@ -107,14 +149,7 @@ class ProfileDialer(private val profile: Profile) : ProxyDialer {
     override fun openUdpChannel(): UdpChannel {
         return when (profile.protocol) {
             "vless" -> if (profile.mux) {
-                val session = sharedMux().openUdpSession()
-                object : UdpChannel {
-                    override fun sendTo(host: String, port: Int, data: ByteArray) =
-                        session.sendTo(host, port, data)
-                    override fun receiveFrom(): UdpDatagram? =
-                        session.receiveFrom()?.let { UdpDatagram(it.host, it.port, it.data) }
-                    override fun close() = session.close()
-                }
+                muxUdpChannelAdapter()
             } else {
                 object : UdpChannel {
                     private var client: VlessClient? = null
@@ -142,7 +177,9 @@ class ProfileDialer(private val profile: Profile) : ProxyDialer {
                     }
                 }
             }
-            "vmess" -> object : UdpChannel {
+            "vmess" -> if (profile.mux) {
+                muxUdpChannelAdapter()
+            } else object : UdpChannel {
                 private var client: VmessClient? = null
                 private var boundHost = ""
                 private var boundPort = 0
@@ -231,6 +268,9 @@ private const val WINDOW = 65535
 private const val MSS = 1400
 private const val UDP_IDLE_MS = 60_000L
 private const val TCP_FIN_GRACE_MS = 10_000L
+private const val DNS_PORT = 53
+/** A DNS query with no UDP answer for this long is retried over TCP. */
+private const val DNS_UDP_TIMEOUT_MS = 5_000L
 
 private fun u16At(b: ByteArray, off: Int): Int =
     ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
@@ -363,11 +403,25 @@ class TunForwarder(
     private val emitLock = Object()
     private var sweeper: Thread? = null
 
+    // Diagnostics counters (dial failures are logged for the first few,
+    // then as throttled summaries — failures must never be silent, but a
+    // dead server must not flood the log either).
+    private val tcpDialFailureCount = AtomicInteger(0)
+
+    // DNS state. dnsUdpFailedDests remembers, per DNS destination
+    // ("ip:port"), that UDP failed (throw or timeout) so later queries go
+    // straight to DNS-over-TCP. It lives on the forwarder instance, i.e.
+    // exactly one VPN session — a reconnect starts with a clean slate.
+    private val dnsUdpFailedDests = ConcurrentHashMap<String, Boolean>()
+    private val dnsQueryLogCount = AtomicInteger(0)
+    private val dnsReplyLogCount = AtomicInteger(0)
+    private val dnsFailureCount = AtomicInteger(0)
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
         sweeper = Thread({
             while (running.get()) {
-                try { Thread.sleep(5_000) } catch (e: InterruptedException) { break }
+                try { Thread.sleep(1_000) } catch (e: InterruptedException) { break }
                 sweep()
             }
         }, "d2xray-tun-sweeper").apply { isDaemon = true; start() }
@@ -387,6 +441,19 @@ class TunForwarder(
     private fun sweep() {
         val now = System.currentTimeMillis()
         for ((key, flow) in udpFlows) {
+            // DNS-over-TCP watchdog: a DNS query that got no UDP answer in
+            // time is re-served over TCP, and the destination is remembered
+            // as UDP-broken for the rest of this session.
+            if (key.dstPort == DNS_PORT) {
+                val expired = flow.expireDnsQueries(now, DNS_UDP_TIMEOUT_MS)
+                for (payload in expired) {
+                    dnsUdpFailedDests[dnsDestKey(key.dstIp, key.dstPort)] = true
+                    noteDnsFailure("timeout UDP ke ${ipString(key.dstIp)}:${key.dstPort} (>5 dtk tanpa jawaban)")
+                    log("DNS via TCP (UDP gagal): ${ipString(key.dstIp)}:${key.dstPort}")
+                    if (payload.size >= 2) flow.noteTcpAnswered(u16At(payload, 0))
+                    serveDnsViaTcp(key, payload)
+                }
+            }
             if (now - flow.lastActivityMs > UDP_IDLE_MS) {
                 if (udpFlows.remove(key, flow)) flow.forceClose()
             }
@@ -397,6 +464,68 @@ class TunForwarder(
                 if (tcpFlows.remove(key, flow)) flow.forceClose()
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // DNS helpers
+    // ------------------------------------------------------------------
+
+    private fun dnsDestKey(dstIp: Int, dstPort: Int): String = "${ipString(dstIp)}:$dstPort"
+
+    /** Counts a DNS failure; logs the first few and a throttled summary after that. */
+    private fun noteDnsFailure(detail: String) {
+        val n = dnsFailureCount.incrementAndGet()
+        if (n <= 5 || n % 10 == 0) log("DNS gagal ($n): $detail")
+    }
+
+    private fun logDnsQuery(dstIp: Int, dstPort: Int, viaTcp: Boolean) {
+        val n = dnsQueryLogCount.incrementAndGet()
+        if (n <= 5) log("DNS query -> ${ipString(dstIp)}:$dstPort via ${if (viaTcp) "TCP" else "UDP"}")
+    }
+
+    private fun logDnsReply(srcIp: Int, srcPort: Int, bytes: Int) {
+        val n = dnsReplyLogCount.incrementAndGet()
+        if (n <= 3) log("DNS reply <- ${ipString(srcIp)}:$srcPort ($bytes byte)")
+    }
+
+    /**
+     * DNS-over-TCP fallback (RFC 1035 §4.2.2 framing: a 2-byte length
+     * prefix in both directions) through the dialer's normal TCP path.
+     * The answer is injected back to the client as an ordinary UDP reply
+     * packet from the DNS server. Runs on its own thread.
+     */
+    private fun serveDnsViaTcp(key: FlowKey, query: ByteArray) {
+        Thread({
+            var stream: DuplexStream? = null
+            try {
+                stream = dialer.openTcp(ipString(key.dstIp), key.dstPort)
+                val framed = ByteArray(2 + query.size)
+                framed[0] = ((query.size ushr 8) and 0xFF).toByte()
+                framed[1] = (query.size and 0xFF).toByte()
+                query.copyInto(framed, 2)
+                stream.send(framed)
+                var buf = ByteArray(0)
+                while (buf.size < 2) {
+                    val chunk = stream.receive()
+                        ?: throw IOException("DNS/TCP: koneksi tutup sebelum header panjang")
+                    buf += chunk
+                }
+                val len = u16At(buf, 0)
+                if (len <= 0) throw IOException("DNS/TCP: panjang jawaban tidak valid ($len)")
+                while (buf.size < 2 + len) {
+                    val chunk = stream.receive()
+                        ?: throw IOException("DNS/TCP: koneksi tutup di tengah jawaban")
+                    buf += chunk
+                }
+                val answer = buf.copyOfRange(2, 2 + len)
+                emit(buildUdpPacket(key.dstIp, key.srcIp, key.dstPort, key.srcPort, answer))
+                logDnsReply(key.dstIp, key.dstPort, answer.size)
+            } catch (t: Throwable) {
+                noteDnsFailure("DNS/TCP ke ${ipString(key.dstIp)}:${key.dstPort}: ${t.javaClass.simpleName}: ${t.message}")
+            } finally {
+                try { stream?.close() } catch (t: Throwable) { /* ignore */ }
+            }
+        }, "d2xray-dns-tcp").apply { isDaemon = true; start() }
     }
 
     private fun emit(packet: ByteArray) {
@@ -522,7 +651,10 @@ class TunForwarder(
                 val s = try {
                     dialer.openTcp(ipString(key.dstIp), key.dstPort)
                 } catch (t: Throwable) {
-                    log("d2xray: TCP ${ipString(key.dstIp)}:${key.dstPort} dial failed: ${t.message}")
+                    val n = tcpDialFailureCount.incrementAndGet()
+                    if (n <= 5 || n % 20 == 0) {
+                        log("d2xray: TCP ${ipString(key.dstIp)}:${key.dstPort} dial failed ($n): ${t.javaClass.simpleName}: ${t.message}")
+                    }
                     synchronized(lock) {
                         if (!closed) sendRstLocked()
                     }
@@ -548,7 +680,9 @@ class TunForwarder(
                     s.send(item)
                 }
             } catch (t: Throwable) {
-                // Stream send failed: tear the flow down.
+                if (!closed) {
+                    log("d2xray: TCP ${ipString(key.dstIp)}:${key.dstPort} up-pump error: ${t.javaClass.simpleName}: ${t.message}")
+                }
             } finally {
                 try { s.close() } catch (t: Throwable) { /* ignore */ }
                 onServerEof()
@@ -576,6 +710,9 @@ class TunForwarder(
                 }
             } catch (t: Throwable) {
                 // Stream read failed: treat as EOF.
+                if (!closed) {
+                    log("d2xray: TCP ${ipString(key.dstIp)}:${key.dstPort} down-pump error: ${t.javaClass.simpleName}: ${t.message}")
+                }
             } finally {
                 onServerEof()
             }
@@ -702,13 +839,30 @@ class TunForwarder(
         val payloadEnd = if (udpLen in 8..(end - ihl)) ihl + udpLen else end
         val payload = packet.copyOfRange(ihl + 8, payloadEnd)
         val key = FlowKey(srcIp, srcPort, dstIp, dstPort)
+        val isDns = dstPort == DNS_PORT
+
+        // DNS destination already known to be UDP-broken this session:
+        // straight to DNS-over-TCP, no UDP attempt.
+        if (isDns && dnsUdpFailedDests.containsKey(dnsDestKey(dstIp, dstPort))) {
+            logDnsQuery(dstIp, dstPort, viaTcp = true)
+            serveDnsViaTcp(key, payload)
+            return
+        }
+        if (isDns) logDnsQuery(dstIp, dstPort, viaTcp = false)
 
         var flow = udpFlows[key]
         if (flow == null) {
             val created = try {
                 UdpFlow(key)
             } catch (t: Throwable) {
-                log("d2xray: UDP ${ipString(dstIp)}:$dstPort dial failed: ${t.message}")
+                if (isDns) {
+                    noteDnsFailure("buka channel UDP ke ${ipString(dstIp)}:$dstPort: ${t.javaClass.simpleName}: ${t.message}")
+                    dnsUdpFailedDests[dnsDestKey(dstIp, dstPort)] = true
+                    log("DNS via TCP (UDP gagal): ${ipString(dstIp)}:$dstPort")
+                    serveDnsViaTcp(key, payload)
+                } else {
+                    log("d2xray: UDP ${ipString(dstIp)}:$dstPort dial failed: ${t.javaClass.simpleName}: ${t.message}")
+                }
                 return
             }
             val prev = udpFlows.putIfAbsent(key, created)
@@ -720,18 +874,59 @@ class TunForwarder(
             }
         }
         flow.lastActivityMs = System.currentTimeMillis()
+        if (isDns) flow.trackDnsQuery(payload)
         try {
             flow.channel.sendTo(ipString(dstIp), dstPort, payload)
         } catch (t: Throwable) {
-            log("d2xray: UDP ${ipString(dstIp)}:$dstPort send failed: ${t.message}")
-            if (udpFlows.remove(key, flow)) flow.forceClose()
+            if (isDns) {
+                noteDnsFailure("kirim UDP ke ${ipString(dstIp)}:$dstPort: ${t.javaClass.simpleName}: ${t.message}")
+                dnsUdpFailedDests[dnsDestKey(dstIp, dstPort)] = true
+                log("DNS via TCP (UDP gagal): ${ipString(dstIp)}:$dstPort")
+                if (udpFlows.remove(key, flow)) flow.forceClose()
+                serveDnsViaTcp(key, payload)
+            } else {
+                log("d2xray: UDP ${ipString(dstIp)}:$dstPort send failed: ${t.javaClass.simpleName}: ${t.message}")
+                if (udpFlows.remove(key, flow)) flow.forceClose()
+            }
         }
     }
+
+    private class PendingDnsQuery(val payload: ByteArray, val sentAtMs: Long)
 
     private inner class UdpFlow(val key: FlowKey) {
         val channel: UdpChannel = dialer.openUdpChannel()
         @Volatile var lastActivityMs: Long = System.currentTimeMillis()
         @Volatile var closed = false
+
+        // DNS bookkeeping (only used when key.dstPort == DNS_PORT): queries
+        // awaiting a UDP answer, by DNS transaction ID, and IDs already
+        // answered via the TCP fallback (late UDP duplicates get dropped).
+        private val pendingDns = ConcurrentHashMap<Int, PendingDnsQuery>()
+        private val tcpAnsweredDns = ConcurrentHashMap<Int, Long>()
+
+        fun trackDnsQuery(payload: ByteArray) {
+            if (key.dstPort != DNS_PORT || payload.size < 2) return
+            pendingDns[u16At(payload, 0)] = PendingDnsQuery(payload, System.currentTimeMillis())
+        }
+
+        fun noteTcpAnswered(dnsId: Int) {
+            tcpAnsweredDns[dnsId] = System.currentTimeMillis()
+        }
+
+        /** Removes and returns the payloads of DNS queries unanswered for > [timeoutMs]. */
+        fun expireDnsQueries(nowMs: Long, timeoutMs: Long): List<ByteArray> {
+            if (key.dstPort != DNS_PORT || pendingDns.isEmpty()) return emptyList()
+            val out = mutableListOf<ByteArray>()
+            val it = pendingDns.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (nowMs - e.value.sentAtMs > timeoutMs) {
+                    out.add(e.value.payload)
+                    it.remove()
+                }
+            }
+            return out
+        }
 
         fun start() {
             Thread({
@@ -750,10 +945,27 @@ class TunForwarder(
                                 .fold(0) { acc, b -> (acc shl 8) or (b.toInt() and 0xFF) }
                             srcPort = datagram.port
                         }
+                        if (key.dstPort == DNS_PORT && datagram.data.size >= 2) {
+                            val dnsId = u16At(datagram.data, 0)
+                            if (tcpAnsweredDns.remove(dnsId) != null) {
+                                // Late duplicate: the TCP fallback already
+                                // answered this query; don't inject it twice.
+                                continue
+                            }
+                            pendingDns.remove(dnsId)
+                            logDnsReply(srcIp, srcPort, datagram.data.size)
+                        }
                         emit(buildUdpPacket(srcIp, key.srcIp, srcPort, key.srcPort, datagram.data))
                     }
                 } catch (t: Throwable) {
                     // Channel failed: session over.
+                    if (!closed) {
+                        if (key.dstPort == DNS_PORT) {
+                            noteDnsFailure("channel UDP dari ${ipString(key.dstIp)}:${key.dstPort}: ${t.javaClass.simpleName}: ${t.message}")
+                        } else {
+                            log("d2xray: UDP ${ipString(key.dstIp)}:${key.dstPort} pump error: ${t.javaClass.simpleName}: ${t.message}")
+                        }
+                    }
                 } finally {
                     udpFlows.remove(key, this)
                 }
