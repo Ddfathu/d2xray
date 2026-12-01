@@ -59,10 +59,15 @@ class WsTransport(
         val plain = Socket()
         // Loop-safety hook for the VPN service: protect() must run BEFORE
         // connect() so the proxy's own traffic never enters its own TUN.
+        // A protect() refusal is NOT fatal here: the VPN Builder already
+        // excludes this app itself (addDisallowedApplication), so our own
+        // sockets can never enter the TUN anyway — some ROMs (HyperOS)
+        // refuse protect() for exactly that reason. Log once and continue.
         val protector = socketProtector
         if (protector != null && !protector(plain)) {
-            try { plain.close() } catch (t: Throwable) { /* ignore */ }
-            throw IOException("Socket protect() failed")
+            if (protectFailureLogged.compareAndSet(false, true)) {
+                try { onProtectFailure?.invoke() } catch (t: Throwable) { /* ignore */ }
+            }
         }
         plain.connect(InetSocketAddress(host, port), connectTimeoutMs)
         val sock: Socket = if (useTls) wrapTls(plain) else plain
@@ -313,5 +318,17 @@ class WsTransport(
          */
         @Volatile
         var socketProtector: ((Socket) -> Boolean)? = null
+
+        /** One-time log guard for the protect()-refused fallback above. */
+        val protectFailureLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /**
+         * Invoked once when protect() refuses a socket (see connect()).
+         * D2VpnService installs the D2Log line here; a callback (rather
+         * than a direct D2Log reference) keeps WsTransport free of any
+         * Android/service dependency for the JVM harness.
+         */
+        @Volatile
+        var onProtectFailure: (() -> Unit)? = null
     }
 }
