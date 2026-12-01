@@ -1,0 +1,203 @@
+package com.d2xray.app
+
+import java.io.ByteArrayOutputStream
+import java.net.InetAddress
+
+/** Shared target-address encoding helpers for the proxy protocol clients. */
+internal object AddrCodec {
+    fun isIpv4Literal(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        return parts.all { p -> p.isNotEmpty() && p.length <= 3 && p.all { it.isDigit() } && p.toInt() <= 255 }
+    }
+
+    fun isIpv6Literal(host: String): Boolean = host.contains(':')
+
+    fun ipv4Bytes(host: String): ByteArray =
+        ByteArray(4) { i -> host.split('.')[i].toInt().toByte() }
+
+    fun ipv6Bytes(host: String): ByteArray = InetAddress.getByName(host).address
+
+    /** VLESS address block: type 1 = IPv4, 2 = domain (len-prefixed), 3 = IPv6. */
+    fun encodeVless(host: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        when {
+            isIpv4Literal(host) -> { out.write(1); out.write(ipv4Bytes(host)) }
+            isIpv6Literal(host) -> { out.write(3); out.write(ipv6Bytes(host)) }
+            else -> {
+                val b = host.toByteArray(Charsets.UTF_8)
+                require(b.size <= 255) { "Domain too long" }
+                out.write(2); out.write(b.size); out.write(b)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /** SOCKS5-style address block (Trojan): type 1 = IPv4, 3 = domain, 4 = IPv6. */
+    fun encodeSocks(host: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        when {
+            isIpv4Literal(host) -> { out.write(1); out.write(ipv4Bytes(host)) }
+            isIpv6Literal(host) -> { out.write(4); out.write(ipv6Bytes(host)) }
+            else -> {
+                val b = host.toByteArray(Charsets.UTF_8)
+                require(b.size <= 255) { "Domain too long" }
+                out.write(3); out.write(b.size); out.write(b)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /** Length of a SOCKS5-style address block starting at [offset] in [buf], or -1 if incomplete. */
+    fun socksBlockLength(buf: ByteArray, offset: Int): Int {
+        if (offset >= buf.size) return -1
+        return when (buf[offset].toInt() and 0xFF) {
+            1 -> 1 + 4 + 2
+            3 -> {
+                if (offset + 1 >= buf.size) -1 else 1 + 1 + (buf[offset + 1].toInt() and 0xFF) + 2
+            }
+            4 -> 1 + 16 + 2
+            else -> -2
+        }
+    }
+}
+
+/**
+ * VLESS client (protocol written from scratch, Xray "VLESS" request format):
+ *
+ *   request  = version(1)=0 | uuid(16) | addonLen(1)=0 | command(1) | port(2, BE) | address | payload
+ *   command 1 = TCP, 2 = UDP. Address types: 1 IPv4, 2 domain, 3 IPv6.
+ *   response = version(1) | addonLen(1) | payload...   (2-byte header, skipped once)
+ *
+ * UDP over the stream is framed: every datagram is prefixed with its 2-byte
+ * big-endian length, in both directions.
+ *
+ * Transport is WebSocket only in this stage (WsTransport).
+ */
+class VlessClient(private val profile: Profile) {
+
+    private var ws: WsTransport? = null
+    private var udpMode = false
+    private var responseHeaderStripped = false
+    private var rxBuf = ByteArray(0)
+
+    fun openTcp(targetHost: String, targetPort: Int, firstPayload: ByteArray = ByteArray(0)) {
+        open(command = 1, targetHost = targetHost, targetPort = targetPort, firstPayload = firstPayload)
+    }
+
+    fun openUdp(targetHost: String, targetPort: Int) {
+        open(command = 2, targetHost = targetHost, targetPort = targetPort, firstPayload = ByteArray(0))
+    }
+
+    private fun open(command: Int, targetHost: String, targetPort: Int, firstPayload: ByteArray) {
+        check(ws == null) { "VlessClient is already open" }
+        udpMode = command == 2
+        val transport = newTransport()
+        transport.connect()
+        val header = buildRequestHeader(command, targetHost, targetPort)
+        // Header and first payload go out as ONE WebSocket message: stream
+        // gateways sniff the protocol from the first chunk.
+        transport.send(header + firstPayload)
+        ws = transport
+    }
+
+    /** TCP mode: send raw stream bytes. UDP mode: send one framed datagram. */
+    fun send(data: ByteArray) {
+        val transport = ws ?: throw IllegalStateException("VlessClient is not open")
+        if (udpMode) {
+            require(data.size <= 0xFFFF) { "Datagram too large" }
+            val framed = ByteArray(2 + data.size)
+            framed[0] = ((data.size ushr 8) and 0xFF).toByte()
+            framed[1] = (data.size and 0xFF).toByte()
+            data.copyInto(framed, 2)
+            transport.send(framed)
+        } else {
+            transport.send(data)
+        }
+    }
+
+    /**
+     * TCP mode: next chunk of the stream (VLESS response header stripped on
+     * the first call). UDP mode: next complete datagram. Null = closed.
+     */
+    fun receive(): ByteArray? {
+        val transport = ws ?: throw IllegalStateException("VlessClient is not open")
+        if (udpMode) return receiveDatagram(transport)
+        if (responseHeaderStripped) return transport.receive()
+        // Strip the 2-byte response header, which may share a message with data.
+        while (true) {
+            if (rxBuf.size >= 2) {
+                val rest = rxBuf.copyOfRange(2, rxBuf.size)
+                rxBuf = ByteArray(0)
+                responseHeaderStripped = true
+                if (rest.isNotEmpty()) return rest
+                // Header arrived alone; fall through to the next message.
+                return transport.receive()
+            }
+            val msg = transport.receive() ?: return null
+            rxBuf += msg
+        }
+    }
+
+    private fun receiveDatagram(transport: WsTransport): ByteArray? {
+        while (true) {
+            if (rxBuf.size >= 2) {
+                val len = ((rxBuf[0].toInt() and 0xFF) shl 8) or (rxBuf[1].toInt() and 0xFF)
+                if (rxBuf.size >= 2 + len) {
+                    val datagram = rxBuf.copyOfRange(2, 2 + len)
+                    rxBuf = rxBuf.copyOfRange(2 + len, rxBuf.size)
+                    return datagram
+                }
+            }
+            val msg = transport.receive() ?: return null
+            rxBuf += msg
+        }
+    }
+
+    fun close() {
+        try { ws?.close() } catch (t: Throwable) { /* ignore */ }
+        ws = null
+    }
+
+    private fun newTransport(): WsTransport {
+        if (profile.network != "ws") {
+            throw IllegalArgumentException("d2xray stage 1-2 supports WebSocket transport only, profile uses '${profile.network}'")
+        }
+        if (profile.security == "reality") {
+            throw IllegalArgumentException("REALITY is not supported by the from-scratch client")
+        }
+        return WsTransport(
+            host = profile.address,
+            port = profile.port,
+            useTls = profile.security == "tls",
+            path = profile.path.ifBlank { "/" },
+            hostHeader = profile.host,
+            sni = profile.sni
+        )
+    }
+
+    companion object {
+        fun buildRequestHeader(command: Int, uuid: String, targetHost: String, targetPort: Int): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(0) // version
+            out.write(uuidToBytes(uuid))
+            out.write(0) // addon length
+            out.write(command)
+            out.write((targetPort ushr 8) and 0xFF)
+            out.write(targetPort and 0xFF)
+            out.write(AddrCodec.encodeVless(targetHost))
+            return out.toByteArray()
+        }
+
+        fun uuidToBytes(uuid: String): ByteArray {
+            val hex = uuid.replace("-", "")
+            require(hex.length == 32) { "Invalid UUID: $uuid" }
+            return ByteArray(16) { i ->
+                hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+        }
+    }
+
+    private fun buildRequestHeader(command: Int, targetHost: String, targetPort: Int): ByteArray =
+        buildRequestHeader(command, profile.credential, targetHost, targetPort)
+}
