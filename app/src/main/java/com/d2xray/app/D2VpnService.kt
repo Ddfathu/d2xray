@@ -115,6 +115,9 @@ class D2VpnService : VpnService() {
         // Every socket the protocol clients open (inside WsTransport) must
         // bypass this VPN, or the proxy would try to tunnel itself.
         WsTransport.socketProtector = { s -> protect(s) }
+        WsTransport.onProtectFailure = {
+            D2Log.add("protect() ditolak sistem — lanjut tanpa protect (app sudah di-exclude dari TUN)")
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
