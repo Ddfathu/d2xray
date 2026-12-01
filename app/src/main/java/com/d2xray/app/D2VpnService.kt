@@ -186,6 +186,7 @@ class D2VpnService : VpnService() {
 
             val fwd = TunForwarder(
                 dialer = dialer,
+                fastFailNonDnsUdp = profile.isCloudflareLb(),
                 emitPacket = { packet ->
                     synchronized(outLock) {
                         out.write(packet)
