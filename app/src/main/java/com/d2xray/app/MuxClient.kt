@@ -7,14 +7,20 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Xray Mux.Cool client on top of a VLESS WebSocket connection, written from
- * scratch to match the framing spoken by Xray-core's common/mux and by the
- * user's Cloudflare Worker VLESS script (which accepts VLESS command 0x03).
+ * Xray Mux.Cool client written from scratch to match the framing spoken by
+ * Xray-core's common/mux and by the user's Cloudflare Worker script (which
+ * accepts VLESS command 0x03 and VMess command 0x03 to v1.mux.cool).
  *
- * Wire format:
- *   - One WsTransport connection. The VLESS request header is sent with
- *     command byte 0x03 (Mux) and NO target address after it. The peer's
- *     2-byte VLESS response header is skipped once, as with plain VLESS.
+ * The frame codec runs over an abstract duplex byte stream ([DuplexStream]):
+ *   - VLESS: one WsTransport connection; the VLESS request header is sent
+ *     with command byte 0x03 (Mux) and NO target address after it; the
+ *     peer's 2-byte VLESS response header is skipped once, as with plain
+ *     VLESS. Construct with MuxClient(profile).
+ *   - VMess: a VmessClient after its AEAD handshake with command 0x03 and
+ *     no target address; the mux frames ride the decrypted VMess chunk
+ *     stream (no extra prefix). Construct with MuxClient.overVmess(profile).
+ *
+ * Wire format (frames, identical for both carriers):
  *   - Every frame: [2B metaLen BE][meta][if option&0x01: 2B dataLen BE][data]
  *     meta = [2B sessionID BE][1B status][1B option]
  *     status: 1 New, 2 Keep, 3 End, 4 KeepAlive. option: 0x01 Data, 0x02 Error.
@@ -27,7 +33,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *     metas with extra bytes, and incoming UDP data is tagged the same way.
  *
  * Usage:
- *   val mux = MuxClient(profile); mux.connect()
+ *   val mux = MuxClient(profile); mux.connect()          // VLESS carrier
+ *   val mux = MuxClient.overVmess(profile); mux.connect() // VMess carrier
  *   val s = mux.openStream("example.com", 80)   // MuxStream: send/receive/close
  *   val u = mux.openUdpSession()                // sendTo / receiveFrom / close
  *   mux.close()
@@ -35,7 +42,18 @@ import java.util.concurrent.atomic.AtomicInteger
  * A single daemon reader thread demultiplexes incoming frames into
  * per-session queues. Session IDs are allocated from 1 upward (uint16).
  */
-class MuxClient(private val profile: Profile) {
+class MuxClient private constructor(
+    private val opener: () -> DuplexStream,
+    private val responsePrefixBytes: Int,
+    private val log: (String) -> Unit = {}
+) {
+
+    /** VLESS carrier: opens the WebSocket and sends the cmd-0x03 header. */
+    constructor(profile: Profile, log: (String) -> Unit = {}) :
+        this({ vlessByteStream(profile) }, 2, log)
+
+    /** Already-connected byte stream (no response prefix). Used by tests. */
+    internal constructor(stream: DuplexStream) : this({ stream }, 0, {})
 
     /** One UDP datagram with its source, as returned by MuxUdpSession.receiveFrom(). */
     data class UdpPacket(val host: String, val port: Int, val data: ByteArray) {
@@ -51,7 +69,7 @@ class MuxClient(private val profile: Profile) {
         @Volatile var ended: Boolean = false
     }
 
-    private var ws: WsTransport? = null
+    private var stream: DuplexStream? = null
     @Volatile private var closed = false
     private var readerThread: Thread? = null
 
@@ -60,21 +78,14 @@ class MuxClient(private val profile: Profile) {
 
     private val rxLock = Object()
     private var rxBuf = ByteArray(0)
-    private var responseHeaderStripped = false
+    private var prefixStripped = false
 
     fun connect() {
-        check(ws == null) { "MuxClient is already connected" }
-        val transport = newTransport()
-        transport.connect()
-        // VLESS header with command 0x03 (Mux) and no target after it.
-        val header = ByteArrayOutputStream()
-        header.write(0) // version
-        header.write(VlessClient.uuidToBytes(profile.credential))
-        header.write(0) // addon length
-        header.write(0x03) // command: Mux
-        transport.send(header.toByteArray())
-        ws = transport
+        check(stream == null) { "MuxClient is already connected" }
+        val s = opener() // performs the carrier handshake (VLESS header / VMess AEAD)
+        stream = s
         closed = false
+        prefixStripped = responsePrefixBytes == 0
         readerThread = Thread({ readerLoop() }, "d2xray-mux-reader").apply {
             isDaemon = true
             start()
@@ -102,8 +113,8 @@ class MuxClient(private val profile: Profile) {
 
     fun close() {
         closed = true
-        try { ws?.close() } catch (t: Throwable) { /* ignore */ }
-        ws = null
+        try { stream?.close() } catch (t: Throwable) { /* ignore */ }
+        stream = null
         eofAllSessions()
     }
 
@@ -205,7 +216,7 @@ class MuxClient(private val profile: Profile) {
     private fun readerLoop() {
         try {
             while (!closed) {
-                val msg = ws?.receive() ?: break
+                val msg = stream?.receive() ?: break
                 synchronized(rxLock) {
                     rxBuf += msg
                     drainFrames()
@@ -213,6 +224,9 @@ class MuxClient(private val profile: Profile) {
             }
         } catch (t: Throwable) {
             // Socket closed or reset: fall through and EOF every session.
+            if (!closed) {
+                log("Mux reader berhenti: ${t.javaClass.simpleName}: ${t.message}")
+            }
         } finally {
             eofAllSessions()
         }
@@ -220,10 +234,10 @@ class MuxClient(private val profile: Profile) {
 
     /** Parses and dispatches every complete frame currently in rxBuf. Caller holds rxLock. */
     private fun drainFrames() {
-        if (!responseHeaderStripped) {
-            if (rxBuf.size < 2) return
-            rxBuf = rxBuf.copyOfRange(2, rxBuf.size)
-            responseHeaderStripped = true
+        if (!prefixStripped) {
+            if (rxBuf.size < responsePrefixBytes) return
+            rxBuf = rxBuf.copyOfRange(responsePrefixBytes, rxBuf.size)
+            prefixStripped = true
         }
         while (true) {
             if (rxBuf.size < 2) return
@@ -310,7 +324,7 @@ class MuxClient(private val profile: Profile) {
     // ------------------------------------------------------------------
 
     private fun sendFrame(sid: Int, status: Int, option: Int, metaExtra: ByteArray, data: ByteArray?) {
-        val transport = ws ?: throw IllegalStateException("MuxClient is not connected")
+        val s = stream ?: throw IllegalStateException("MuxClient is not connected")
         val metaLen = 4 + metaExtra.size
         val out = ByteArrayOutputStream()
         out.write((metaLen ushr 8) and 0xFF)
@@ -326,7 +340,7 @@ class MuxClient(private val profile: Profile) {
             out.write(d.size and 0xFF)
             out.write(d)
         }
-        transport.send(out.toByteArray())
+        s.send(out.toByteArray())
     }
 
     /** [network][2B port BE][1B addrType][address] — the mux port-first target block. */
@@ -382,24 +396,7 @@ class MuxClient(private val profile: Profile) {
     }
 
     private fun ensureConnected() {
-        if (ws == null) connect()
-    }
-
-    private fun newTransport(): WsTransport {
-        if (profile.network != "ws") {
-            throw IllegalArgumentException("d2xray supports WebSocket transport only, profile uses '${profile.network}'")
-        }
-        if (profile.security == "reality") {
-            throw IllegalArgumentException("REALITY is not supported by the from-scratch client")
-        }
-        return WsTransport(
-            host = profile.address,
-            port = profile.port,
-            useTls = profile.security == "tls",
-            path = profile.path.ifBlank { "/" },
-            hostHeader = profile.host,
-            sni = profile.sni
-        )
+        if (stream == null) connect()
     }
 
     companion object {
@@ -412,5 +409,53 @@ class MuxClient(private val profile: Profile) {
         private const val NETWORK_TCP = 1
         private const val NETWORK_UDP = 2
         private const val MAX_FRAME_DATA = 16 * 1024
+
+        /**
+         * VMess carrier: performs the VMess AEAD handshake with command
+         * 0x03 (no target address) and returns the decrypted chunk stream
+         * as the mux byte stream. The VMess response header is consumed
+         * inside VmessClient, so no prefix is stripped by the mux layer.
+         */
+        fun overVmess(profile: Profile, log: (String) -> Unit = {}): MuxClient =
+            MuxClient({
+                val client = VmessClient(profile)
+                client.openMux()
+                object : DuplexStream {
+                    override fun send(data: ByteArray) = client.send(data)
+                    override fun receive(): ByteArray? = client.receive()
+                    override fun close() = client.close()
+                }
+            }, 0, log)
+
+        /** VLESS carrier: WS connect + the cmd-0x03 request header. */
+        private fun vlessByteStream(profile: Profile): DuplexStream {
+            if (profile.network != "ws") {
+                throw IllegalArgumentException("d2xray supports WebSocket transport only, profile uses '${profile.network}'")
+            }
+            if (profile.security == "reality") {
+                throw IllegalArgumentException("REALITY is not supported by the from-scratch client")
+            }
+            val transport = WsTransport(
+                host = profile.address,
+                port = profile.port,
+                useTls = profile.security == "tls",
+                path = profile.path.ifBlank { "/" },
+                hostHeader = profile.host,
+                sni = profile.sni
+            )
+            transport.connect()
+            // VLESS header with command 0x03 (Mux) and no target after it.
+            val header = ByteArrayOutputStream()
+            header.write(0) // version
+            header.write(VlessClient.uuidToBytes(profile.credential))
+            header.write(0) // addon length
+            header.write(0x03) // command: Mux
+            transport.send(header.toByteArray())
+            return object : DuplexStream {
+                override fun send(data: ByteArray) = transport.send(data)
+                override fun receive(): ByteArray? = transport.receive()
+                override fun close() = transport.close()
+            }
+        }
     }
 }
