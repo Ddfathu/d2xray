@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * host (one retry) instead of surfacing the dead connection forever.
  * Switches are reported through [log] in Indonesian.
  *
- * Mux (VLESS only; ignored when the inner protocol is vmess/trojan):
+ * Mux (VLESS and VMess; ignored when the inner protocol is trojan):
  * multiplexing is per-connection, so one MuxClient per host would defeat
  * the sharing. With mux on, the LB dialer pins ONE host per LB-dialer
  * instance (the VPN session): the host is chosen with the same ordered
@@ -92,6 +92,10 @@ class LoadBalanceDialer(
     @Volatile private var closed = false
     @Volatile private var proberThread: Thread? = null
 
+    /** Host of the most recent successful TCP dial (or pinned mux host). */
+    @Volatile var lastSuccessfulServer: String? = null
+        private set
+
     fun healthOf(host: String): HostHealth = healthMap.getOrPut(host) { HostHealth() }
 
     // ------------------------------------------------------------------
@@ -106,8 +110,9 @@ class LoadBalanceDialer(
             "vless"
         }
 
-    /** Mux exists only for VLESS in this app; ignored for vmess/trojan. */
-    private fun muxEffective(): Boolean = lbProfile.mux && effectiveProtocol() == "vless"
+    /** Mux exists for VLESS and VMess in this app; ignored for trojan. */
+    private fun muxEffective(): Boolean =
+        lbProfile.mux && (effectiveProtocol() == "vless" || effectiveProtocol() == "vmess")
 
     /** The concrete per-host profile for one list entry (see class doc). */
     fun concreteProfile(server: LbServer): Profile {
@@ -258,12 +263,17 @@ class LoadBalanceDialer(
         var last: Throwable? = null
         for (server in candidates) {
             val dialer = innerFactory(concreteProfile(server))
+            val started = System.nanoTime()
             try {
                 val stream = dialer.openTcp(host, port)
+                val ms = (System.nanoTime() - started) / 1_000_000
+                log("LB dial ${server.host} -> $host:$port OK ($ms ms)")
                 markOk(server.host)
+                lastSuccessfulServer = server.host
                 logSwitchIfPending(server.host)
                 return wrapStream(server, stream)
             } catch (t: Throwable) {
+                log("LB dial ${server.host} -> $host:$port GAGAL ${t.javaClass.simpleName}: ${t.message}")
                 last = t
                 markFailed(server.host)
             }
@@ -307,15 +317,20 @@ class LoadBalanceDialer(
         var last: Throwable? = null
         for (server in orderedCandidates(offset.getAndIncrement())) {
             val dialer = innerFactory(concreteProfile(server))
+            val started = System.nanoTime()
             try {
                 val result = probe(dialer)
+                val ms = (System.nanoTime() - started) / 1_000_000
+                log("LB dial (mux) ${server.host} OK ($ms ms)")
                 sessionDialer = dialer
                 sessionServer = server
                 sessionProbed = true
                 markOk(server.host)
+                lastSuccessfulServer = server.host
                 logSwitchIfPending(server.host)
                 return server to result
             } catch (t: Throwable) {
+                log("LB dial (mux) ${server.host} GAGAL ${t.javaClass.simpleName}: ${t.message}")
                 last = t
                 markFailed(server.host)
                 try { dialer.close() } catch (ignored: Throwable) { /* best effort */ }
@@ -362,6 +377,7 @@ class LoadBalanceDialer(
             val dialer = innerFactory(concreteProfile(server))
             udpDialer = dialer
             udpServer = server
+            lastSuccessfulServer = server.host
             logSwitchIfPending(server.host)
             return wrapChannel(server, dialer.openUdpChannel())
         }
