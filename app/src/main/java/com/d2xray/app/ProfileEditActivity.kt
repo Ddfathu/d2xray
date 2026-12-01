@@ -162,6 +162,30 @@ class ProfileEditActivity : Activity() {
         val port = form.field("Port", p.port.toString(), number = true)
         val path = form.field("Path", p.path)
 
+        form.section("Mode Server")
+        val lbOn = form.check("Load balancing aktif (otomatis pindah server kalau mati)", p.lbEnabled)
+        val manualInitial = listOf(p.lbManualHost.ifBlank { "(memuat daftar server…)" })
+        val manual = form.spinner("Server manual (dipakai kalau LB mati)", manualInitial, 0)
+        fun refreshManualEnabled() { manual.isEnabled = !lbOn.isChecked }
+        lbOn.setOnCheckedChangeListener { _, _ -> refreshManualEnabled() }
+        refreshManualEnabled()
+        // Fill the manual-server spinner from the (cached/fetched) list.
+        Thread {
+            try {
+                val url = p.listUrl.ifBlank { ServerList.DEFAULT_LIST_URL }
+                val hosts = ServerList.fetchList(this, url).servers.map { it.host }
+                if (hosts.isNotEmpty()) {
+                    runOnUiThread {
+                        manual.adapter = ArrayAdapter(
+                            this, android.R.layout.simple_spinner_dropdown_item, hosts
+                        )
+                        val sel = hosts.indexOf(p.lbManualHost).coerceAtLeast(0)
+                        manual.setSelection(sel)
+                    }
+                }
+            } catch (t: Throwable) { /* keep the placeholder entry */ }
+        }.start()
+
         form.section("Mux")
         val mux = form.check("Mux (VLESS/VMess — satu koneksi bersama untuk semua flow)", p.mux)
         fun refreshMuxEnabled() {
@@ -208,6 +232,11 @@ class ProfileEditActivity : Activity() {
             p.sniOverride = sni.text.toString().trim()
             p.hostOverride = host.text.toString().trim()
             p.port = portNum
+            p.lbEnabled = lbOn.isChecked
+            if (!lbOn.isChecked) {
+                val picked = manual.selectedItem?.toString().orEmpty()
+                if (picked.isNotBlank() && !picked.startsWith("(")) p.lbManualHost = picked
+            }
             p.path = path.text.toString().trim().ifEmpty { "/" }
             p.network = "ws"
             p.security = "tls"
