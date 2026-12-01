@@ -122,21 +122,31 @@ class VlessClient(private val profile: Profile) {
      */
     fun receive(): ByteArray? {
         val transport = ws ?: throw IllegalStateException("VlessClient is not open")
+        // The 2-byte VLESS response header precedes ALL data, in TCP and UDP
+        // mode alike. Strip it exactly once before either path consumes bytes:
+        // in UDP mode it otherwise parses as a zero-length datagram and the
+        // real first datagram (e.g. a DNS answer) is silently shifted.
+        if (!responseHeaderStripped) {
+            if (!stripResponseHeader(transport)) return null
+        }
         if (udpMode) return receiveDatagram(transport)
-        if (responseHeaderStripped) return transport.receive()
-        // Strip the 2-byte response header, which may share a message with data.
-        while (true) {
-            if (rxBuf.size >= 2) {
-                val rest = rxBuf.copyOfRange(2, rxBuf.size)
-                rxBuf = ByteArray(0)
-                responseHeaderStripped = true
-                if (rest.isNotEmpty()) return rest
-                // Header arrived alone; fall through to the next message.
-                return transport.receive()
-            }
-            val msg = transport.receive() ?: return null
+        if (rxBuf.isNotEmpty()) {
+            val out = rxBuf
+            rxBuf = ByteArray(0)
+            return out
+        }
+        return transport.receive()
+    }
+
+    /** Buffers messages until at least the 2 header bytes are present, then drops them. False = stream closed first. */
+    private fun stripResponseHeader(transport: WsTransport): Boolean {
+        while (rxBuf.size < 2) {
+            val msg = transport.receive() ?: return false
             rxBuf += msg
         }
+        rxBuf = rxBuf.copyOfRange(2, rxBuf.size)
+        responseHeaderStripped = true
+        return true
     }
 
     private fun receiveDatagram(transport: WsTransport): ByteArray? {
