@@ -1,0 +1,317 @@
+package com.d2xray.app
+
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+
+/**
+ * Minimal RFC 6455 WebSocket client written by hand over a plain socket
+ * (or an SSLSocket for wss). No libraries: the HTTP Upgrade handshake,
+ * client frame masking, fragmentation reassembly, ping->pong and close
+ * handling are all implemented here.
+ *
+ * Blocking, stream-like API:
+ *   val ws = WsTransport(...); ws.connect()
+ *   ws.send(bytes)                 // one binary message
+ *   val msg = ws.receive()         // one complete message, or null on close/EOF
+ *   ws.close()
+ *
+ * One receive() call returns exactly one complete (reassembled) message.
+ */
+class WsTransport(
+    val host: String,
+    val port: Int,
+    val useTls: Boolean = false,
+    val path: String = "/",
+    /** Value for the Host header; empty = host:port of the connection. */
+    val hostHeader: String = "",
+    /** TLS SNI override; empty = hostHeader if set, else the connect host. */
+    val sni: String = "",
+    val userAgent: String = "d2xray/0.1",
+    val extraHeaders: Map<String, String> = emptyMap(),
+    val connectTimeoutMs: Int = 10_000,
+    /** Socket read timeout; 0 = block forever. */
+    val readTimeoutMs: Int = 0
+) {
+    private var socket: Socket? = null
+    private var input: InputStream? = null
+    private var output: OutputStream? = null
+    private val sendLock = Object()
+    private val random = SecureRandom()
+
+    @Volatile
+    var isOpen: Boolean = false
+        private set
+
+    private var closedByPeer = false
+
+    fun connect() {
+        val plain = Socket()
+        // Loop-safety hook for the VPN service: protect() must run BEFORE
+        // connect() so the proxy's own traffic never enters its own TUN.
+        val protector = socketProtector
+        if (protector != null && !protector(plain)) {
+            try { plain.close() } catch (t: Throwable) { /* ignore */ }
+            throw IOException("Socket protect() failed")
+        }
+        plain.connect(InetSocketAddress(host, port), connectTimeoutMs)
+        val sock: Socket = if (useTls) wrapTls(plain) else plain
+        sock.soTimeout = readTimeoutMs
+        socket = sock
+        input = sock.getInputStream()
+        output = sock.getOutputStream()
+        handshake()
+        isOpen = true
+    }
+
+    private fun wrapTls(plain: Socket): SSLSocket {
+        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val ssl = factory.createSocket(plain, host, port, true) as SSLSocket
+        val sniName = when {
+            sni.isNotBlank() -> sni
+            hostHeader.isNotBlank() -> hostHeader.substringBefore(':')
+            else -> host
+        }
+        val params = ssl.sslParameters
+        // SNI only accepts host names, not IP literals.
+        if (!isIpLiteral(sniName)) {
+            params.serverNames = listOf(SNIHostName(sniName))
+        }
+        params.applicationProtocols = arrayOf("http/1.1")
+        ssl.sslParameters = params
+        ssl.startHandshake()
+        return ssl
+    }
+
+    private fun isIpLiteral(name: String): Boolean {
+        if (name.contains(':')) return true // IPv6
+        return name.isNotEmpty() && name.all { it.isDigit() || it == '.' }
+    }
+
+    private fun handshake() {
+        val keyBytes = ByteArray(16)
+        random.nextBytes(keyBytes)
+        val key = Base64.getEncoder().encodeToString(keyBytes)
+
+        val hostValue = when {
+            hostHeader.isNotBlank() -> hostHeader
+            port == 443 || port == 80 -> host
+            else -> "$host:$port"
+        }
+        val wsPath = if (path.isBlank()) "/" else if (path.startsWith("/")) path else "/$path"
+
+        val sb = StringBuilder()
+        sb.append("GET ").append(wsPath).append(" HTTP/1.1\r\n")
+        sb.append("Host: ").append(hostValue).append("\r\n")
+        sb.append("Upgrade: websocket\r\n")
+        sb.append("Connection: Upgrade\r\n")
+        sb.append("Sec-WebSocket-Key: ").append(key).append("\r\n")
+        sb.append("Sec-WebSocket-Version: 13\r\n")
+        if (userAgent.isNotBlank()) sb.append("User-Agent: ").append(userAgent).append("\r\n")
+        for ((k, v) in extraHeaders) {
+            sb.append(k).append(": ").append(v).append("\r\n")
+        }
+        sb.append("\r\n")
+        output!!.write(sb.toString().toByteArray(Charsets.US_ASCII))
+        output!!.flush()
+
+        val responseHead = readHttpHead()
+        val lines = responseHead.split("\r\n")
+        val statusLine = lines.firstOrNull() ?: throw IOException("Empty WebSocket handshake response")
+        val status = statusLine.split(" ").getOrNull(1)?.toIntOrNull()
+            ?: throw IOException("Bad WebSocket handshake status line: $statusLine")
+        if (status != 101) {
+            throw IOException("WebSocket upgrade rejected: $statusLine")
+        }
+        // Verify Sec-WebSocket-Accept when the server sends it.
+        val accept = lines.firstOrNull { it.startsWith("Sec-WebSocket-Accept:", ignoreCase = true) }
+            ?.substringAfter(':')?.trim()
+        if (accept != null) {
+            val expected = Base64.getEncoder().encodeToString(
+                MessageDigest.getInstance("SHA-1")
+                    .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.US_ASCII))
+            )
+            if (accept != expected) throw IOException("Bad Sec-WebSocket-Accept from server")
+        }
+    }
+
+    /** Reads one byte at a time up to the blank line, so no frame bytes are swallowed. */
+    private fun readHttpHead(): String {
+        val buf = ByteArrayOutputStream()
+        var matched = 0 // progress through "\r\n\r\n"
+        val terminator = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte(), '\r'.code.toByte(), '\n'.code.toByte())
+        while (matched < 4) {
+            val b = input!!.read()
+            if (b < 0) throw EOFException("Connection closed during WebSocket handshake")
+            buf.write(b)
+            matched = if (b.toByte() == terminator[matched]) matched + 1 else if (b.toByte() == terminator[0]) 1 else 0
+            if (buf.size() > 64 * 1024) throw IOException("WebSocket handshake response too large")
+        }
+        return buf.toString(Charsets.US_ASCII.name())
+    }
+
+    /** Sends one binary message (single frame; client frames are always masked). */
+    fun send(data: ByteArray) {
+        synchronized(sendLock) {
+            writeFrame(0x2, data)
+        }
+    }
+
+    private fun sendControl(opcode: Int, payload: ByteArray) {
+        synchronized(sendLock) {
+            writeFrame(opcode, payload)
+        }
+    }
+
+    private fun writeFrame(opcode: Int, payload: ByteArray) {
+        val out = output ?: throw IOException("WebSocket is not connected")
+        val header = ByteArrayOutputStream()
+        header.write(0x80 or opcode) // FIN + opcode
+        val maskBit = 0x80
+        when {
+            payload.size < 126 -> header.write(maskBit or payload.size)
+            payload.size <= 0xFFFF -> {
+                header.write(maskBit or 126)
+                header.write((payload.size ushr 8) and 0xFF)
+                header.write(payload.size and 0xFF)
+            }
+            else -> {
+                header.write(maskBit or 127)
+                val len = payload.size.toLong()
+                for (shift in 56 downTo 0 step 8) {
+                    header.write(((len ushr shift) and 0xFF).toInt())
+                }
+            }
+        }
+        val mask = ByteArray(4)
+        random.nextBytes(mask)
+        header.write(mask)
+        out.write(header.toByteArray())
+        if (payload.isNotEmpty()) {
+            val masked = ByteArray(payload.size)
+            for (i in payload.indices) {
+                masked[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+            }
+            out.write(masked)
+        }
+        out.flush()
+    }
+
+    /**
+     * Returns the next complete message (fragments reassembled), or null when
+     * the connection is closed (close frame, EOF, or after close()).
+     * Control frames are handled internally: ping is answered with pong.
+     */
+    fun receive(): ByteArray? {
+        if (closedByPeer) return null
+        val message = ByteArrayOutputStream()
+        var started = false
+        while (true) {
+            val frame = readFrame() ?: run {
+                closedByPeer = true
+                return null
+            }
+            when (frame.opcode) {
+                0x0, 0x1, 0x2 -> { // continuation / text / binary
+                    started = true
+                    message.write(frame.payload)
+                    if (frame.fin) return message.toByteArray()
+                }
+                0x8 -> { // close
+                    closedByPeer = true
+                    try { sendControl(0x8, frame.payload) } catch (t: Throwable) { /* best effort */ }
+                    closeSocket()
+                    return null
+                }
+                0x9 -> { // ping -> pong with identical payload
+                    try { sendControl(0xA, frame.payload) } catch (t: Throwable) { /* ignore */ }
+                    if (started && !frame.fin) continue
+                }
+                0xA -> { /* pong: ignore */ }
+                else -> { /* unknown opcode: ignore */ }
+            }
+        }
+    }
+
+    private class Frame(val fin: Boolean, val opcode: Int, val payload: ByteArray)
+
+    private fun readFrame(): Frame? {
+        val inp = input ?: return null
+        val b0 = inp.read()
+        if (b0 < 0) return null
+        val b1 = inp.read()
+        if (b1 < 0) return null
+        val fin = (b0 and 0x80) != 0
+        val opcode = b0 and 0x0F
+        val masked = (b1 and 0x80) != 0
+        var len = (b1 and 0x7F).toLong()
+        when (len) {
+            126L -> len = ((readByteOrEof(inp) shl 8) or readByteOrEof(inp)).toLong()
+            127L -> {
+                len = 0
+                repeat(8) { len = (len shl 8) or readByteOrEof(inp).toLong() }
+            }
+        }
+        if (len < 0 || len > 64 * 1024 * 1024) throw IOException("WebSocket frame too large: $len")
+        val mask = if (masked) readFully(inp, 4) else null
+        val payload = readFully(inp, len.toInt())
+        if (mask != null) {
+            for (i in payload.indices) {
+                payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+            }
+        }
+        return Frame(fin, opcode, payload)
+    }
+
+    private fun readByteOrEof(inp: InputStream): Int {
+        val b = inp.read()
+        if (b < 0) throw EOFException("Connection closed inside WebSocket frame")
+        return b
+    }
+
+    private fun readFully(inp: InputStream, n: Int): ByteArray {
+        val buf = ByteArray(n)
+        var off = 0
+        while (off < n) {
+            val r = inp.read(buf, off, n - off)
+            if (r < 0) throw EOFException("Connection closed inside WebSocket frame payload")
+            off += r
+        }
+        return buf
+    }
+
+    fun close() {
+        if (isOpen) {
+            try { sendControl(0x8, byteArrayOf()) } catch (t: Throwable) { /* best effort */ }
+        }
+        isOpen = false
+        closedByPeer = true
+        closeSocket()
+    }
+
+    private fun closeSocket() {
+        try { socket?.close() } catch (t: Throwable) { /* ignore */ }
+        socket = null
+    }
+
+    companion object {
+        /**
+         * Optional hook invoked on every new plain socket BEFORE connect()
+         * (for TLS sockets this is the underlying socket of the SSLSocket).
+         * D2VpnService installs VpnService.protect() here; null on the JVM
+         * test harness and everywhere else.
+         */
+        @Volatile
+        var socketProtector: ((Socket) -> Boolean)? = null
+    }
+}
