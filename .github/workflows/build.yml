@@ -25,7 +25,9 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
       - name: Restore signing keystore
-        run: echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > "$RUNNER_TEMP/d2xray.keystore"
+        run: |
+          echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > "$RUNNER_TEMP/d2xray.keystore"
+          "$JAVA_HOME/bin/keytool" -list -keystore "$RUNNER_TEMP/d2xray.keystore" -storepass "${{ secrets.KEYSTORE_PASSWORD }}" -alias "${{ secrets.KEY_ALIAS }}"
       - name: Build release APK
         env:
           KEYSTORE_FILE: ${{ runner.temp }}/d2xray.keystore
