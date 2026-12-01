@@ -32,6 +32,8 @@ data class Profile(
     var dialOverride: String = "", // cflb only ("URL server"): dial this host[:port] instead of the list entry's host; blank = dial the entry itself
     var sniOverride: String = "", // cflb only: TLS SNI for all hosts; blank = the dialed address's host
     var hostOverride: String = "", // cflb only: WS Host header for all hosts; blank = the current list entry's host
+    var lbEnabled: Boolean = true, // cflb only: true = load balancing (auto-switch); false = manual mode, always dial lbManualHost
+    var lbManualHost: String = "", // cflb only: pinned server host used when lbEnabled == false; blank = first list entry
     var rawLink: String = ""
 ) {
     fun displayName(): String =
@@ -67,6 +69,8 @@ data class Profile(
         o.put("dialOverride", dialOverride)
         o.put("sniOverride", sniOverride)
         o.put("hostOverride", hostOverride)
+        o.put("lbEnabled", lbEnabled)
+        o.put("lbManualHost", lbManualHost)
         o.put("rawLink", rawLink)
         return o
     }
@@ -98,6 +102,8 @@ data class Profile(
             dialOverride = o.optString("dialOverride"),
             sniOverride = o.optString("sniOverride"),
             hostOverride = o.optString("hostOverride"),
+            lbEnabled = o.optBoolean("lbEnabled", true),
+            lbManualHost = o.optString("lbManualHost"),
             rawLink = o.optString("rawLink")
         )
     }
