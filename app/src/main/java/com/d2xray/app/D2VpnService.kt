@@ -278,14 +278,16 @@ class D2VpnService : VpnService() {
         }
     }
 
-    /** TCP leg: open a stream to example.com:80 through the dialer and GET /. */
+    /** TCP leg: GET www.gstatic.com/generate_204 through the dialer; any bytes back = pass.
+     *  (example.com:80 is NOT used: the Cloudflare Worker fleet kills sessions to that
+     *  target specifically — even real Xray gets zero bytes back from it.) */
     private fun tcpSelfTest(dialer: ProxyDialer): Boolean {
         val started = System.nanoTime()
         var stream: DuplexStream? = null
         try {
-            stream = dialer.openTcp("example.com", 80)
+            stream = dialer.openTcp("www.gstatic.com", 80)
             stream.send(
-                "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                "GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n"
                     .toByteArray(Charsets.US_ASCII)
             )
             val first = receiveWithTimeout(stream, SELF_TEST_TCP_TIMEOUT_MS)
