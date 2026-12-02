@@ -216,7 +216,16 @@ class MuxClient private constructor(
     private fun readerLoop() {
         try {
             while (!closed) {
-                val msg = stream?.receive() ?: break
+                val msg = stream?.receive()
+                if (msg == null) {
+                    // Clean EOF: the peer (server) closed the connection.
+                    // Log it — a silent break here EOFs every mux stream
+                    // at once with no trace of who closed the session.
+                    if (!closed) {
+                        log("Mux reader berhenti: koneksi ditutup dari sisi server (EOF bersih) — semua stream mux ditutup")
+                    }
+                    break
+                }
                 synchronized(rxLock) {
                     rxBuf += msg
                     drainFrames()

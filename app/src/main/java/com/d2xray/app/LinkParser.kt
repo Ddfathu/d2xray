@@ -72,6 +72,7 @@ object LinkParser {
 
     private fun normalizeNetwork(type: String?): String = when (type?.lowercase()) {
         "ws", "websocket" -> "ws"
+        "dnstt" -> "dnstt"
         "httpupgrade" -> "httpupgrade"
         "xhttp", "splithttp" -> "xhttp"
         "grpc" -> "grpc"
@@ -112,6 +113,12 @@ object LinkParser {
         } else {
             q["path"] ?: "/"
         }
+        // DNSTT (type=dnstt, v2rayNG-style): the link address IS the NS
+        // domain; dnsttSettings travel as extra query params when present.
+        // Anything missing keeps the profile defaults (resolvers
+        // 8.8.8.8:53, transport udp, qtype TXT, keyless).
+        val isDnstt = network == "dnstt"
+        val dnsttTransportParam = (q["transport"] ?: "").lowercase()
         return Profile(
             name = name,
             protocol = protocol,
@@ -130,6 +137,23 @@ object LinkParser {
             realityShortId = q["sid"] ?: "",
             realitySpiderX = q["spx"] ?: "",
             xhttpMode = q["mode"] ?: "stream-one",
+            dnsttDomain = if (isDnstt) (q["domain"] ?: q["dnsttDomain"] ?: host) else "",
+            dnsttResolvers = if (isDnstt) {
+                q["resolvers"] ?: q["resolver"] ?: q["endpoint"] ?: q["dns"] ?: "8.8.8.8:53"
+            } else {
+                "8.8.8.8:53"
+            },
+            dnsttTransport = if (isDnstt && dnsttTransportParam in listOf("udp", "tcp", "tls", "http")) {
+                dnsttTransportParam
+            } else {
+                "udp"
+            },
+            dnsttQtype = if (isDnstt) {
+                (q["qtype"] ?: q["qType"] ?: "TXT").uppercase().let { if (it == "SPF") "SPF" else "TXT" }
+            } else {
+                "TXT"
+            },
+            dnsttPubKey = if (isDnstt) (q["pubkey"] ?: q["pubKey"] ?: "") else "",
             rawLink = link
         )
     }

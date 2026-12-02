@@ -72,11 +72,15 @@ internal object AddrCodec {
  * UDP over the stream is framed: every datagram is prefixed with its 2-byte
  * big-endian length, in both directions.
  *
- * Transport is WebSocket only in this stage (WsTransport).
+ * Transport is WebSocket by default; with a streamProvider the same
+ * handshake/framing runs over any DuplexStream (DNSTT smux streams).
  */
-class VlessClient(private val profile: Profile) {
+class VlessClient(
+    private val profile: Profile,
+    private val streamProvider: (() -> DuplexStream)? = null
+) {
 
-    private var ws: WsTransport? = null
+    private var stream: DuplexStream? = null
     private var udpMode = false
     private var responseHeaderStripped = false
     private var rxBuf = ByteArray(0)
@@ -90,20 +94,32 @@ class VlessClient(private val profile: Profile) {
     }
 
     private fun open(command: Int, targetHost: String, targetPort: Int, firstPayload: ByteArray) {
-        check(ws == null) { "VlessClient is already open" }
+        check(stream == null) { "VlessClient is already open" }
         udpMode = command == 2
-        val transport = newTransport()
-        transport.connect()
+        // Default path: a fresh WebSocket. With a streamProvider (e.g. a
+        // DNSTT smux stream) the byte stream is already connected — the
+        // VLESS handshake runs over it exactly the same way.
+        val s: DuplexStream = if (streamProvider != null) {
+            streamProvider.invoke()
+        } else {
+            val transport = newTransport()
+            transport.connect()
+            object : DuplexStream {
+                override fun send(data: ByteArray) = transport.send(data)
+                override fun receive(): ByteArray? = transport.receive()
+                override fun close() = transport.close()
+            }
+        }
         val header = buildRequestHeader(command, targetHost, targetPort)
-        // Header and first payload go out as ONE WebSocket message: stream
+        // Header and first payload go out as ONE message: stream
         // gateways sniff the protocol from the first chunk.
-        transport.send(header + firstPayload)
-        ws = transport
+        s.send(header + firstPayload)
+        stream = s
     }
 
     /** TCP mode: send raw stream bytes. UDP mode: send one framed datagram. */
     fun send(data: ByteArray) {
-        val transport = ws ?: throw IllegalStateException("VlessClient is not open")
+        val transport = stream ?: throw IllegalStateException("VlessClient is not open")
         if (udpMode) {
             require(data.size <= 0xFFFF) { "Datagram too large" }
             val framed = ByteArray(2 + data.size)
@@ -121,7 +137,7 @@ class VlessClient(private val profile: Profile) {
      * the first call). UDP mode: next complete datagram. Null = closed.
      */
     fun receive(): ByteArray? {
-        val transport = ws ?: throw IllegalStateException("VlessClient is not open")
+        val transport = stream ?: throw IllegalStateException("VlessClient is not open")
         // The 2-byte VLESS response header precedes ALL data, in TCP and UDP
         // mode alike. Strip it exactly once before either path consumes bytes:
         // in UDP mode it otherwise parses as a zero-length datagram and the
@@ -139,7 +155,7 @@ class VlessClient(private val profile: Profile) {
     }
 
     /** Buffers messages until at least the 2 header bytes are present, then drops them. False = stream closed first. */
-    private fun stripResponseHeader(transport: WsTransport): Boolean {
+    private fun stripResponseHeader(transport: DuplexStream): Boolean {
         while (rxBuf.size < 2) {
             val msg = transport.receive() ?: return false
             rxBuf += msg
@@ -149,7 +165,7 @@ class VlessClient(private val profile: Profile) {
         return true
     }
 
-    private fun receiveDatagram(transport: WsTransport): ByteArray? {
+    private fun receiveDatagram(transport: DuplexStream): ByteArray? {
         while (true) {
             if (rxBuf.size >= 2) {
                 val len = ((rxBuf[0].toInt() and 0xFF) shl 8) or (rxBuf[1].toInt() and 0xFF)
@@ -165,8 +181,8 @@ class VlessClient(private val profile: Profile) {
     }
 
     fun close() {
-        try { ws?.close() } catch (t: Throwable) { /* ignore */ }
-        ws = null
+        try { stream?.close() } catch (t: Throwable) { /* ignore */ }
+        stream = null
     }
 
     private fun newTransport(): WsTransport {

@@ -34,6 +34,13 @@ data class Profile(
     var hostOverride: String = "", // cflb only: WS Host header for all hosts; blank = the current list entry's host
     var lbEnabled: Boolean = true, // cflb only: true = load balancing (auto-switch); false = manual mode, always dial lbManualHost
     var lbManualHost: String = "", // cflb only: pinned server host used when lbEnabled == false; blank = first list entry
+    var dnsttDomain: String = "", // network == "dnstt" (vless): tunnel NS domain; blank = profile address
+    var dnsttResolvers: String = "8.8.8.8:53", // dnstt: resolver endpoint(s) the DNS queries are sent to (first entry used)
+    var dnsttTransport: String = "udp", // dnstt: udp | tcp | tls | http — how queries reach the resolver
+    var dnsttQtype: String = "TXT", // dnstt: TXT | SPF (SPF = type 99, TXT wire codec)
+    var dnsttPubKey: String = "", // dnstt: server Noise pubkey, 64 hex chars; blank = keyless mode
+    var engine: String = "kotlin", // RETIRED (v0.4.6 removed the Mihomo binary): kept only so old profile JSON still parses
+    var mihomoConfig: String = "", // RETIRED with the Mihomo engine; unused, kept for JSON compat
     var rawLink: String = ""
 ) {
     fun displayName(): String =
@@ -71,6 +78,13 @@ data class Profile(
         o.put("hostOverride", hostOverride)
         o.put("lbEnabled", lbEnabled)
         o.put("lbManualHost", lbManualHost)
+        o.put("dnsttDomain", dnsttDomain)
+        o.put("dnsttResolvers", dnsttResolvers)
+        o.put("dnsttTransport", dnsttTransport)
+        o.put("dnsttQtype", dnsttQtype)
+        o.put("dnsttPubKey", dnsttPubKey)
+        o.put("engine", engine)
+        o.put("mihomoConfig", mihomoConfig)
         o.put("rawLink", rawLink)
         return o
     }
@@ -104,6 +118,13 @@ data class Profile(
             hostOverride = o.optString("hostOverride"),
             lbEnabled = o.optBoolean("lbEnabled", true),
             lbManualHost = o.optString("lbManualHost"),
+            dnsttDomain = o.optString("dnsttDomain"),
+            dnsttResolvers = o.optString("dnsttResolvers", "8.8.8.8:53"),
+            dnsttTransport = o.optString("dnsttTransport", "udp"),
+            dnsttQtype = o.optString("dnsttQtype", "TXT"),
+            dnsttPubKey = o.optString("dnsttPubKey"),
+            engine = o.optString("engine", "kotlin"),
+            mihomoConfig = o.optString("mihomoConfig"),
             rawLink = o.optString("rawLink")
         )
     }

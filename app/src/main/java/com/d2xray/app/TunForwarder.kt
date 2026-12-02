@@ -44,6 +44,18 @@ interface UdpChannel {
 interface ProxyDialer {
     /** Opens a proxied TCP stream; throws on failure (the error surfaces). */
     fun openTcp(host: String, port: Int): DuplexStream
+
+    /**
+     * Opens a stream and delivers [firstPayload] as the stream's first
+     * bytes. Implementations that can fold it into the proxy handshake's
+     * first WebSocket message (one round trip less, like Xray) override
+     * this; the default opens and sends.
+     */
+    fun openTcp(host: String, port: Int, firstPayload: ByteArray): DuplexStream {
+        val s = openTcp(host, port)
+        if (firstPayload.isNotEmpty()) s.send(firstPayload)
+        return s
+    }
     fun openUdpChannel(): UdpChannel
     /** Releases shared resources (the shared mux connection, if any). */
     fun close()
@@ -52,12 +64,16 @@ interface ProxyDialer {
 /** Builds the protocol clients for one [Profile]. */
 class ProfileDialer(
     private val profile: Profile,
-    private val log: (String) -> Unit = {}
+    private val log: (String) -> Unit = {},
+    private val dnsttTransportOverride: DnsttDnsTransport? = null
 ) : ProxyDialer {
 
     private val muxLock = Object()
     private var mux: MuxClient? = null
     private val dialOkCount = AtomicInteger(0)
+
+    private val dnsttLock = Object()
+    private var dnstt: DnsttClient? = null
 
     /** The shared mux connection (VLESS or VMess carrier), created lazily. */
     private fun sharedMux(): MuxClient {
@@ -92,10 +108,73 @@ class ProfileDialer(
         }
     }
 
-    override fun openTcp(host: String, port: Int): DuplexStream {
+    // ------------------------------------------------------------------
+    // DNSTT (network == "dnstt", VLESS only): one shared DnsttClient
+    // session per dialer; every flow is one smux stream on it, and the
+    // VLESS handshake runs over that stream. Mirrors the mux lifecycle.
+    // ------------------------------------------------------------------
+
+    private fun sharedDnstt(): DnsttClient {
+        synchronized(dnsttLock) {
+            dnstt?.let { return it }
+            val pubKey = decodeHexOrNull(profile.dnsttPubKey)
+            if (profile.dnsttPubKey.isNotBlank() && pubKey == null) {
+                log("DNSTT: pubkey di profil tidak valid (harus 64 hex) — lanjut mode keyless")
+            }
+            val endpoint = profile.dnsttResolvers
+                .split(',', ' ', ';')
+                .firstOrNull { it.isNotBlank() }
+                ?.trim()
+                ?: DnsttClient.DEFAULT_ENDPOINT
+            val c = DnsttClient(
+                domain = profile.dnsttDomain.ifBlank { profile.address },
+                endpoint = endpoint,
+                transportKind = profile.dnsttTransport.ifBlank { "udp" },
+                qtype = if (profile.dnsttQtype.equals("SPF", ignoreCase = true)) {
+                    DnsttTunnelConn.TYPE_SPF
+                } else {
+                    DnsCodec.TYPE_TXT
+                },
+                serverPublicKey = pubKey,
+                transportOverride = dnsttTransportOverride,
+                log = log
+            )
+            c.connect() // throws on failure: surfaced, session not cached
+            dnstt = c
+            return c
+        }
+    }
+
+    /** One smux stream on the shared DNSTT session; one rebuild retry. */
+    private fun dnsttStream(): DuplexStream {
+        try {
+            return sharedDnstt().openStream()
+        } catch (t: Throwable) {
+            log("DNSTT: buka stream gagal (${t.javaClass.simpleName}: ${t.message}) — bangun ulang sesi")
+            synchronized(dnsttLock) {
+                try { dnstt?.close() } catch (ignored: Throwable) { /* ignore */ }
+                dnstt = null
+            }
+            return sharedDnstt().openStream()
+        }
+    }
+
+    private fun decodeHexOrNull(hex: String): ByteArray? {
+        val h = hex.trim()
+        if (h.length != 64) return null
+        return try {
+            ByteArray(32) { i -> h.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    override fun openTcp(host: String, port: Int): DuplexStream = openTcp(host, port, ByteArray(0))
+
+    override fun openTcp(host: String, port: Int, firstPayload: ByteArray): DuplexStream {
         val started = System.nanoTime()
         try {
-            val stream = openTcpInner(host, port)
+            val stream = openTcpInner(host, port, firstPayload)
             val ms = (System.nanoTime() - started) / 1_000_000
             val n = dialOkCount.incrementAndGet()
             if (n <= 3 || n % 50 == 0) {
@@ -109,13 +188,27 @@ class ProfileDialer(
         }
     }
 
-    private fun openTcpInner(host: String, port: Int): DuplexStream {
+    private fun openTcpInner(host: String, port: Int, firstPayload: ByteArray): DuplexStream {
+        if (profile.network == "dnstt") {
+            if (profile.protocol != "vless") {
+                throw IllegalArgumentException("Transport DNSTT hanya didukung untuk VLESS (profil ini ${profile.protocol})")
+            }
+            val client = VlessClient(profile) { dnsttStream() }
+            client.openTcp(host, port, firstPayload)
+            return object : DuplexStream {
+                override fun send(data: ByteArray) = client.send(data)
+                override fun receive(): ByteArray? = client.receive()
+                override fun close() = client.close()
+            }
+        }
         return when (profile.protocol) {
             "vless" -> if (profile.mux) {
-                muxStreamAdapter(sharedMux().openStream(host, port))
+                val stream = sharedMux().openStream(host, port)
+                if (firstPayload.isNotEmpty()) stream.send(firstPayload)
+                muxStreamAdapter(stream)
             } else {
                 val client = VlessClient(profile)
-                client.openTcp(host, port)
+                client.openTcp(host, port, firstPayload)
                 object : DuplexStream {
                     override fun send(data: ByteArray) = client.send(data)
                     override fun receive(): ByteArray? = client.receive()
@@ -123,10 +216,12 @@ class ProfileDialer(
                 }
             }
             "vmess" -> if (profile.mux) {
-                muxStreamAdapter(sharedMux().openStream(host, port))
+                val stream = sharedMux().openStream(host, port)
+                if (firstPayload.isNotEmpty()) stream.send(firstPayload)
+                muxStreamAdapter(stream)
             } else {
                 val client = VmessClient(profile)
-                client.openTcp(host, port)
+                client.openTcp(host, port, firstPayload)
                 object : DuplexStream {
                     override fun send(data: ByteArray) = client.send(data)
                     override fun receive(): ByteArray? = client.receive()
@@ -135,7 +230,7 @@ class ProfileDialer(
             }
             "trojan" -> {
                 val client = TrojanClient(profile)
-                client.openTcp(host, port)
+                client.openTcp(host, port, firstPayload)
                 object : DuplexStream {
                     override fun send(data: ByteArray) = client.send(data)
                     override fun receive(): ByteArray? = client.receive()
@@ -146,36 +241,67 @@ class ProfileDialer(
         }
     }
 
+    /**
+     * The VLESS UDP channel: one [VlessClient] bound to the target of its
+     * first sendTo (the forwarder creates one channel per flow, whose
+     * target never changes). [factory] decides the byte-stream transport:
+     * WebSocket by default, a DNSTT smux stream for dnstt profiles.
+     */
+    private fun vlessUdpChannel(factory: () -> VlessClient): UdpChannel =
+        object : UdpChannel {
+            private var client: VlessClient? = null
+            private var boundHost = ""
+            private var boundPort = 0
+            @Volatile private var channelClosed = false
+            override fun sendTo(host: String, port: Int, data: ByteArray) {
+                var c = client
+                if (c == null) {
+                    c = factory()
+                    c.openUdp(host, port)
+                    client = c
+                    boundHost = host
+                    boundPort = port
+                }
+                c.send(data)
+            }
+            override fun receiveFrom(): UdpDatagram? {
+                // The forwarder starts its pump thread BEFORE the
+                // first sendTo() has connected the client; returning
+                // null here would be read as EOF and kill the pump,
+                // silently starving every forwarded datagram (this
+                // was the "DNS repeats forever, Chrome dead" bug:
+                // queries went out, answers were never read). Wait
+                // for the first sendTo() to create the client.
+                while (client == null) {
+                    if (channelClosed) return null
+                    try { Thread.sleep(5) } catch (e: InterruptedException) { return null }
+                }
+                val c = client ?: return null
+                val data = c.receive() ?: return null
+                return UdpDatagram(boundHost, boundPort, data)
+            }
+            override fun close() {
+                channelClosed = true
+                try { client?.close() } catch (t: Throwable) { /* ignore */ }
+                client = null
+            }
+        }
+
     override fun openUdpChannel(): UdpChannel {
+        if (profile.network == "dnstt") {
+            if (profile.protocol != "vless") {
+                throw IllegalArgumentException("Transport DNSTT hanya didukung untuk VLESS (profil ini ${profile.protocol})")
+            }
+            // VLESS UDP (cmd 2, length-framed datagrams) over a dedicated
+            // smux stream on the shared DNSTT session — same channel
+            // shape and pump-race fix as the WebSocket path.
+            return vlessUdpChannel { VlessClient(profile) { dnsttStream() } }
+        }
         return when (profile.protocol) {
             "vless" -> if (profile.mux) {
                 muxUdpChannelAdapter()
             } else {
-                object : UdpChannel {
-                    private var client: VlessClient? = null
-                    private var boundHost = ""
-                    private var boundPort = 0
-                    override fun sendTo(host: String, port: Int, data: ByteArray) {
-                        var c = client
-                        if (c == null) {
-                            c = VlessClient(profile)
-                            c.openUdp(host, port)
-                            client = c
-                            boundHost = host
-                            boundPort = port
-                        }
-                        c.send(data)
-                    }
-                    override fun receiveFrom(): UdpDatagram? {
-                        val c = client ?: return null
-                        val data = c.receive() ?: return null
-                        return UdpDatagram(boundHost, boundPort, data)
-                    }
-                    override fun close() {
-                        try { client?.close() } catch (t: Throwable) { /* ignore */ }
-                        client = null
-                    }
-                }
+                vlessUdpChannel { VlessClient(profile) }
             }
             "vmess" -> if (profile.mux) {
                 muxUdpChannelAdapter()
@@ -183,6 +309,7 @@ class ProfileDialer(
                 private var client: VmessClient? = null
                 private var boundHost = ""
                 private var boundPort = 0
+                @Volatile private var channelClosed = false
                 override fun sendTo(host: String, port: Int, data: ByteArray) {
                     var c = client
                     if (c == null) {
@@ -195,11 +322,23 @@ class ProfileDialer(
                     c.send(data)
                 }
                 override fun receiveFrom(): UdpDatagram? {
+                    // The forwarder starts its pump thread BEFORE the
+                    // first sendTo() has connected the client; returning
+                    // null here would be read as EOF and kill the pump,
+                    // silently starving every forwarded datagram (this
+                    // was the "DNS repeats forever, Chrome dead" bug:
+                    // queries went out, answers were never read). Wait
+                    // for the first sendTo() to create the client.
+                    while (client == null) {
+                        if (channelClosed) return null
+                        try { Thread.sleep(5) } catch (e: InterruptedException) { return null }
+                    }
                     val c = client ?: return null
                     val data = c.receive() ?: return null
                     return UdpDatagram(boundHost, boundPort, data)
-                }
+                    }
                 override fun close() {
+                    channelClosed = true
                     try { client?.close() } catch (t: Throwable) { /* ignore */ }
                     client = null
                 }
@@ -208,6 +347,7 @@ class ProfileDialer(
                 private var client: TrojanClient? = null
                 private var boundHost = ""
                 private var boundPort = 0
+                @Volatile private var channelClosed = false
                 override fun sendTo(host: String, port: Int, data: ByteArray) {
                     var c = client
                     if (c == null) {
@@ -220,11 +360,23 @@ class ProfileDialer(
                     c.sendDatagram(data)
                 }
                 override fun receiveFrom(): UdpDatagram? {
+                    // The forwarder starts its pump thread BEFORE the
+                    // first sendTo() has connected the client; returning
+                    // null here would be read as EOF and kill the pump,
+                    // silently starving every forwarded datagram (this
+                    // was the "DNS repeats forever, Chrome dead" bug:
+                    // queries went out, answers were never read). Wait
+                    // for the first sendTo() to create the client.
+                    while (client == null) {
+                        if (channelClosed) return null
+                        try { Thread.sleep(5) } catch (e: InterruptedException) { return null }
+                    }
                     val c = client ?: return null
                     val data = c.receiveDatagram() ?: return null
                     return UdpDatagram(boundHost, boundPort, data)
-                }
+                    }
                 override fun close() {
+                    channelClosed = true
                     try { client?.close() } catch (t: Throwable) { /* ignore */ }
                     client = null
                 }
@@ -237,6 +389,10 @@ class ProfileDialer(
         synchronized(muxLock) {
             try { mux?.close() } catch (t: Throwable) { /* ignore */ }
             mux = null
+        }
+        synchronized(dnsttLock) {
+            try { dnstt?.close() } catch (t: Throwable) { /* ignore */ }
+            dnstt = null
         }
     }
 }
@@ -266,8 +422,9 @@ private const val TCP_PSH = 0x08
 private const val TCP_ACK = 0x10
 
 private const val WINDOW = 65535
-private const val MSS = 1400
+private const val MSS = 8460 // TUN MTU 8500 (hev-style): fewer, bigger segments — less per-packet overhead on weak CPUs
 private const val UDP_IDLE_MS = 60_000L
+private const val FIRST_PAYLOAD_WAIT_MS = 250L
 private const val TCP_FIN_GRACE_MS = 10_000L
 private const val DNS_PORT = 53
 /** A DNS query with no UDP answer for this long is retried over TCP. */
@@ -370,6 +527,90 @@ private fun buildTcpPacket(
  * fast-fail UDP flows whose upstream is a black hole, so apps (Chrome/QUIC)
  * fall back to TCP immediately instead of stalling on silence.
  */
+/**
+ * Parses a DNS query's first question. Returns (qname, qtype, offset just
+ * past the question) or null when the packet is not a plain single-question
+ * query (responses, multi-question, compressed or malformed names are left
+ * to the normal forwarding path).
+ */
+private fun parseDnsQuestion(packet: ByteArray): Triple<String, Int, Int>? {
+    if (packet.size < 13) return null
+    if ((packet[2].toInt() and 0x80) != 0) return null // QR set: not a query
+    if (u16At(packet, 4) != 1) return null // QDCOUNT must be exactly 1
+    val name = StringBuilder()
+    var i = 12
+    while (true) {
+        if (i >= packet.size) return null
+        val len = packet[i].toInt() and 0xFF
+        if (len == 0) {
+            i++
+            break
+        }
+        if (len > 63 || i + 1 + len > packet.size) return null
+        if (name.isNotEmpty()) name.append('.')
+        for (j in 0 until len) name.append((packet[i + 1 + j].toInt() and 0xFF).toChar())
+        i += 1 + len
+    }
+    if (i + 4 > packet.size) return null
+    return Triple(name.toString(), u16At(packet, i), i + 4)
+}
+
+/** Builds an empty NOERROR DNS response (0 answers) for [query]'s question. */
+private fun buildEmptyDnsResponse(query: ByteArray, questionEnd: Int): ByteArray {
+    val out = ByteArray(questionEnd)
+    query.copyInto(out, 0, 0, questionEnd)
+    out[2] = (0x80 or (query[2].toInt() and 0x79)).toByte() // QR=1, keep opcode+RD
+    out[3] = 0x80.toByte() // RA=1, RCODE=0
+    out[6] = 0; out[7] = 0 // ANCOUNT
+    out[8] = 0; out[9] = 0 // NSCOUNT
+    out[10] = 0; out[11] = 0 // ARCOUNT
+    return out
+}
+
+/** Formats the 16 IPv6 address bytes at [off] as colon-separated hex groups. */
+private fun ipv6String(b: ByteArray, off: Int): String {
+    val sb = StringBuilder()
+    for (i in 0 until 8) {
+        if (i > 0) sb.append(':')
+        sb.append(u16At(b, off + i * 2).toString(16))
+    }
+    return sb.toString()
+}
+
+/** Extracts the first A-record answer IP from a DNS response, or null. */
+private fun firstAAnswer(dns: ByteArray): String? {
+    if (dns.size < 12) return null
+    val qd = u16At(dns, 4)
+    val an = u16At(dns, 6)
+    if (an == 0) return null
+    var i = 12
+    fun skipName(): Boolean {
+        while (true) {
+            if (i >= dns.size) return false
+            val len = dns[i].toInt() and 0xFF
+            if (len == 0) {
+                i++
+                return true
+            }
+            if ((len and 0xC0) == 0xC0) {
+                i += 2
+                return true
+            }
+            i += 1 + len
+        }
+    }
+    repeat(qd) {
+        if (!skipName()) return null
+        i += 4
+    }
+    if (!skipName()) return null
+    if (i + 10 > dns.size) return null
+    val type = u16At(dns, i)
+    val rdlen = u16At(dns, i + 8)
+    if (type != 1 || rdlen != 4 || i + 14 > dns.size) return null
+    return ipString(ipToInt(dns, i + 10))
+}
+
 private fun buildIcmpPortUnreachable(origPacket: ByteArray, ihl: Int, end: Int): ByteArray {
     val quoteLen = minOf(ihl + 8, end)
     val totalLen = 20 + 8 + quoteLen
@@ -389,6 +630,42 @@ private fun buildIcmpPortUnreachable(origPacket: ByteArray, ihl: Int, end: Int):
     pkt[21] = 3
     origPacket.copyInto(pkt, 28, 0, quoteLen)
     put16(pkt, 22, checksumOf(sum16(pkt, 20, totalLen - 20)))
+    return pkt
+}
+
+/** Our TUN IPv6 address (fd00:d2:2026::1), matching the VpnService Builder. */
+private val TUN_IPV6_ADDR = byteArrayOf(
+    0xFD.toByte(), 0x00, 0x00, 0xD2.toByte(), 0x20, 0x26, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+)
+
+/**
+ * ICMPv6 Destination Unreachable (type 1, code 4 = port unreachable) for
+ * an original IPv6 packet, quoting as much of it as fits in 1280 bytes.
+ * Source = our TUN address, destination = the original source. The
+ * checksum covers the IPv6 pseudo-header (RFC 4443).
+ */
+private fun buildIcmpv6Unreachable(origPacket: ByteArray): ByteArray? {
+    if (origPacket.size < 40) return null
+    val quoteLen = minOf(origPacket.size, 1280 - 40 - 8)
+    val icmpLen = 8 + quoteLen
+    val pkt = ByteArray(40 + icmpLen)
+    pkt[0] = 0x60
+    put16(pkt, 4, icmpLen)
+    pkt[6] = 58 // next header: ICMPv6
+    pkt[7] = 64 // hop limit
+    TUN_IPV6_ADDR.copyInto(pkt, 8)
+    origPacket.copyInto(pkt, 24, 8, 24) // dst = original src
+    pkt[40] = 1 // type: destination unreachable
+    pkt[41] = 4 // code: port unreachable
+    origPacket.copyInto(pkt, 48, 0, quoteLen)
+    // Pseudo-header: src(16) dst(16) len(4) zeros(3) next-header(1)=58.
+    var sum = sum16(pkt, 8, 32)
+    sum += (icmpLen ushr 16) and 0xFFFF
+    sum += icmpLen and 0xFFFF
+    sum += 58
+    while (sum ushr 16 != 0) sum = (sum and 0xFFFF) + (sum ushr 16)
+    put16(pkt, 42, checksumOf(sum16(pkt, 40, icmpLen, sum)))
     return pkt
 }
 
@@ -454,6 +731,12 @@ class TunForwarder(
     // exactly one VPN session — a reconnect starts with a clean slate.
     private val dnsUdpFailedDests = ConcurrentHashMap<String, Boolean>()
     private val dnsQueryLogCount = AtomicInteger(0)
+    private val dnsNameLogCount = AtomicInteger(0)
+    private val dnsAnswerLogCount = AtomicInteger(0)
+    private val ipv6DropCount = AtomicInteger(0)
+    private val flowLogCount = AtomicInteger(0)
+    private val flowCloseLogCount = AtomicInteger(0)
+    private val dnsAaaaLogCount = AtomicInteger(0)
     private val dnsReplyLogCount = AtomicInteger(0)
     private val dnsFailureCount = AtomicInteger(0)
 
@@ -471,6 +754,11 @@ class TunForwarder(
         running.set(false)
         sweeper?.interrupt()
         sweeper = null
+        // Close the dialer FIRST: force-closing the flows below makes their
+        // streams error out, and the LB dialer must already be in its
+        // closed state so that teardown noise is not recorded as host
+        // failures (it used to poison the next session's server health).
+        try { dialer.close() } catch (t: Throwable) { /* ignore */ }
         for (flow in tcpFlows.values) flow.forceClose()
         tcpFlows.clear()
         for (flow in udpFlows.values) flow.forceClose()
@@ -575,6 +863,27 @@ class TunForwarder(
     /** Entry point for one raw packet read from the TUN. Called from the single TUN reader thread. */
     fun onPacket(packet: ByteArray) {
         if (packet.size < 20) return
+        if ((packet[0].toInt() ushr 4) == 6) {
+            // IPv6 captured by the Builder's ::/0 route: the stack is
+            // IPv4-only. Do NOT drop silently — a silently dropped SYN
+            // makes the app wait out its full connect timeout before
+            // falling back to IPv4 (FB's photo CDN is IPv6-preferred;
+            // this stall is what made photos "never load"). Answer with
+            // an ICMPv6 Destination Unreachable instead, so the app
+            // fails over to IPv4 instantly. No errors about errors:
+            // skip ICMPv6 originals and multicast destinations.
+            val n = ipv6DropCount.incrementAndGet()
+            if (n <= 8 && packet.size >= 40) {
+                log("IPv6 masuk TUN (ditolak ICMPv6) #$n: ${ipv6String(packet, 8)} -> ${ipv6String(packet, 24)} nextHdr=${packet[6].toInt() and 0xFF}")
+            }
+            if (packet.size >= 40 &&
+                (packet[6].toInt() and 0xFF) != 58 &&
+                (packet[24].toInt() and 0xFF) != 0xFF
+            ) {
+                buildIcmpv6Unreachable(packet)?.let { emit(it) }
+            }
+            return
+        }
         if ((packet[0].toInt() ushr 4) != 4) return // IPv4 only
         val ihl = (packet[0].toInt() and 0x0F) * 4
         if (ihl < 20 || packet.size < ihl) return
@@ -617,6 +926,10 @@ class TunForwarder(
             val flow = TcpFlow(key, seq)
             tcpFlows[key] = flow
             flow.trace("SYN isn=$seq")
+            if (flow.traceId > 10) {
+                val fn = flowLogCount.incrementAndGet()
+                if (fn <= 40) log("FLOW TCP baru: ${ipString(dstIp)}:$dstPort")
+            }
             flow.sendSynAck()
             flow.startSession()
             return
@@ -700,8 +1013,23 @@ class TunForwarder(
         /** Starts the connect + up-pump thread; the down-pump spawns once connected. */
         fun startSession() {
             Thread({
+                // Give the client's first payload (e.g. a TLS ClientHello) a
+                // short window to arrive so it rides WITH the proxy header in
+                // the first WebSocket message, like Xray sends it — one round
+                // trip less per flow. Server-speaks-first flows (SSH) just
+                // pay this small delay once at connect time.
+                val first = try {
+                    sendQueue.poll(FIRST_PAYLOAD_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (e: InterruptedException) {
+                    null
+                }
+                if (first === closeMarker) {
+                    onServerEof()
+                    return@Thread
+                }
+                val firstPayload = first ?: ByteArray(0)
                 val s = try {
-                    dialer.openTcp(ipString(key.dstIp), key.dstPort)
+                    dialer.openTcp(ipString(key.dstIp), key.dstPort, firstPayload)
                 } catch (t: Throwable) {
                     val n = tcpDialFailureCount.incrementAndGet()
                     if (n <= 5 || n % 20 == 0) {
@@ -723,6 +1051,13 @@ class TunForwarder(
             }, "d2xray-tcp-up").apply { isDaemon = true; start() }
         }
 
+        private val createdAtMs = System.currentTimeMillis()
+        @Volatile private var closeReason = ""
+        @Volatile private var streamClosedByUs = false
+        private fun noteCloseReason(reason: String) {
+            if (closeReason.isEmpty()) closeReason = reason
+        }
+
         /** Client payload (queued by onSegment) -> proxy stream. */
         private fun upPump(s: DuplexStream) {
             try {
@@ -733,7 +1068,8 @@ class TunForwarder(
                     upBytes += item.size
                 }
             } catch (t: Throwable) {
-                if (!closed) {
+                if (!closed && !streamClosedByUs) {
+                    noteCloseReason("error kirim ke server: ${t.javaClass.simpleName}: ${t.message}")
                     log("d2xray: TCP ${ipString(key.dstIp)}:${key.dstPort} up-pump error: ${t.javaClass.simpleName}: ${t.message}")
                 }
             } finally {
@@ -748,7 +1084,7 @@ class TunForwarder(
                 var chunkNo = 0
                 while (true) {
                     val chunk = s.receive()
-                    if (chunk == null) { trace("down-pump: receive()=null (peer closed) downBytes=$downBytes"); break }
+                    if (chunk == null) { noteCloseReason("server nutup (EOF)"); trace("down-pump: receive()=null (peer closed) downBytes=$downBytes"); break }
                     if (chunk.isEmpty()) continue
                     chunkNo++
                     downBytes += chunk.size
@@ -767,8 +1103,12 @@ class TunForwarder(
                     }
                 }
             } catch (t: Throwable) {
-                // Stream read failed: treat as EOF.
-                if (!closed) {
+                // Stream read failed: treat as EOF. When WE closed the
+                // stream (client FIN/RST teardown), the blocked read throws
+                // "Socket closed" as a pure echo — that is a normal close,
+                // not an error, and must not be logged as one.
+                if (!closed && !streamClosedByUs) {
+                    noteCloseReason("error dari server: ${t.javaClass.simpleName}: ${t.message}")
                     log("d2xray: TCP ${ipString(key.dstIp)}:${key.dstPort} down-pump error: ${t.javaClass.simpleName}: ${t.message}")
                 }
             } finally {
@@ -781,6 +1121,7 @@ class TunForwarder(
             synchronized(lock) {
                 if (closed) return
                 serverEof = true
+                noteCloseReason(if (clientFin) "tutup normal (FIN dua arah)" else "server nutup duluan (EOF)")
                 sendFinLocked()
                 if (clientFin) finalizeCloseLocked()
             }
@@ -801,9 +1142,16 @@ class TunForwarder(
                 }
                 if (flags and TCP_RST != 0) {
                     trace("RST from client -> finalizeClose")
+                    noteCloseReason("RST dari app")
                 
                     finalizeCloseLocked()
                     return
+                }
+                if (payload.isEmpty() && established && seq - clientNext < 0) {
+                    // TCP keepalive probe (seq below the next expected
+                    // byte): answer with an ACK, otherwise the peer keeps
+                    // probing and may eventually abandon the flow.
+                    sendAckLocked()
                 }
                 if (!established && flags and TCP_ACK != 0 && ack == ourNext) {
                     established = true
@@ -816,6 +1164,7 @@ class TunForwarder(
                     val finSeq = seq + consumedPayload
                     if (finSeq == clientNext && !clientFin) {
                         clientFin = true
+                        noteCloseReason("app nutup (FIN)")
                         trace("client FIN accepted (finSeq ok)")
                         clientNext += 1
                         sendAckLocked()
@@ -826,6 +1175,7 @@ class TunForwarder(
                             // Close the stream: the down-pump sees EOF and
                             // sends our FIN (see onServerEof).
                             sendQueue.offer(closeMarker)
+                            streamClosedByUs = true
                             try { stream?.close() } catch (t: Throwable) { /* ignore */ }
                         }
                     } else if (!clientFin) {
@@ -888,12 +1238,18 @@ class TunForwarder(
         private fun finalizeCloseLocked() {
             if (closed) return
             closed = true
+            streamClosedByUs = true
+            val fc = flowCloseLogCount.incrementAndGet()
+            if (fc <= 120) {
+                log("FLOW tutup: ${ipString(key.dstIp)}:${key.dstPort} (${closeReason.ifEmpty { "tidak tercatat" }}, up=${upBytes}B, down=${downBytes}B, umur=${(System.currentTimeMillis() - createdAtMs) / 1000}s)")
+            }
             tcpFlows.remove(key, this)
             try { stream?.close() } catch (t: Throwable) { /* ignore */ }
             sendQueue.offer(closeMarker)
         }
 
         fun forceClose() {
+            noteCloseReason("dipaksa tutup (VPN berhenti/sweeper)")
             synchronized(lock) { finalizeCloseLocked() }
         }
     }
@@ -911,6 +1267,25 @@ class TunForwarder(
         val payload = packet.copyOfRange(ihl + 8, payloadEnd)
         val key = FlowKey(srcIp, srcPort, dstIp, dstPort)
         val isDns = dstPort == DNS_PORT
+
+        if (isDns) {
+            val question = parseDnsQuestion(payload)
+            if (question != null) {
+                val (qname, qtype, qEnd) = question
+                if (qtype == 28) {
+                    // AAAA (IPv6) query: this TUN is IPv4-only, so a real
+                    // AAAA answer would send apps (Chrome above all) chasing
+                    // IPv6 addresses that can never be routed here. Answer
+                    // locally with an empty NOERROR so the app uses A.
+                    val n = dnsAaaaLogCount.incrementAndGet()
+                    if (n <= 5) log("DNS $qname AAAA -> dijawab kosong lokal (TUN IPv4-only)")
+                    emit(buildUdpPacket(dstIp, srcIp, dstPort, srcPort, buildEmptyDnsResponse(payload, qEnd)))
+                    return
+                }
+                val n = dnsNameLogCount.incrementAndGet()
+                if (n <= 80) log("DNS tanya: $qname (type $qtype)")
+            }
+        }
 
         if (fastFailNonDnsUdp && !isDns) {
             val n = udpBlockLogCount.incrementAndGet()
@@ -1032,6 +1407,11 @@ class TunForwarder(
                             }
                             pendingDns.remove(dnsId)
                             logDnsReply(srcIp, srcPort, datagram.data.size)
+                            val an = dnsAnswerLogCount.incrementAndGet()
+                            if (an <= 20) {
+                                val a = firstAAnswer(datagram.data)
+                                if (a != null) log("DNS jawab A: $a")
+                            }
                         }
                         emit(buildUdpPacket(srcIp, key.srcIp, srcPort, key.srcPort, datagram.data))
                     }

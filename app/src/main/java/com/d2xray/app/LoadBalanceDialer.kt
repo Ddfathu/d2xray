@@ -48,7 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * instance (the VPN session): the host is chosen with the same ordered
  * failover, probing by opening the first stream through the candidate's
  * ProfileDialer (which creates its MuxClient lazily — building the dialer
- * itself is cheap). UDP in mux mode rides the same pinned dialer.
+ * itself is cheap). UDP never rides the mux session (see openUdpChannel).
  *
  * UDP (non-mux): channels are lazy (a non-mux VLESS channel connects on
  * first send), so there is nothing to probe at open time; all channels go
@@ -61,7 +61,16 @@ class LoadBalanceDialer(
     private val innerFactory: (Profile) -> ProxyDialer = { p -> ProfileDialer(p) },
     private val probeFn: (Profile) -> Long = { p -> wsHandshakeProbe(p) },
     private val autoProbe: Boolean = true,
-    private val log: (String) -> Unit = {}
+    private val log: (String) -> Unit = {},
+    /** Hosts known dead from BEFORE this session (host -> failure epoch ms),
+     * e.g. restored from SharedPreferences: they start in the DEAD tier so a
+     * fresh connect does not re-pay the discovery cost for a host that was
+     * already dead minutes ago (the "internet stalls for the first seconds
+     * or minutes after connecting" complaint). The prober still probes
+     * them and revives them if they recover. */
+    private val initialDead: Map<String, Long> = emptyMap(),
+    /** Invoked whenever a host is marked DEAD, so the caller can persist it. */
+    private val onDeadHost: ((String, Long) -> Unit)? = null
 ) : ProxyDialer {
 
     /** Per-host health as tracked by the prober and by dial/stream errors. */
@@ -87,16 +96,64 @@ class LoadBalanceDialer(
     private var sessionProbed = false              // a stream/channel succeeded through it
     private var udpDialer: ProxyDialer? = null     // non-mux UDP: the current dialer
     private var udpServer: LbServer? = null
+    private var muxUdpDialer: ProxyDialer? = null  // mux mode UDP: dedicated NON-mux dialer (mux=false profile)
+    private var muxUdpServer: LbServer? = null
 
     @Volatile private var pendingSwitchFrom: String? = null
     @Volatile private var closed = false
     @Volatile private var proberThread: Thread? = null
 
+    // Mux session liveness (timestamps of the pinned session's traffic,
+    // fed by the stream wrappers in openTcpMux): the watchdog below
+    // rebuilds the session when downstream dies while uploads are
+    // outstanding — the failure mode of a mux session squeezed by a
+    // bug front (handshake fine, uploads fine, downstream ~never).
+    @Volatile private var muxSessionBuiltMs = 0L
+    @Volatile private var muxLastUpMs = 0L
+    @Volatile private var muxLastDownMs = 0L
+    @Volatile private var muxWatchdogThread: Thread? = null
+
     /** Host of the most recent successful TCP dial (or pinned mux host). */
     @Volatile var lastSuccessfulServer: String? = null
         private set
 
-    fun healthOf(host: String): HostHealth = healthMap.getOrPut(host) { HostHealth() }
+    fun healthOf(host: String): HostHealth = healthMap.getOrPut(host) { seededHealth(host) }
+
+    /**
+     * A fresh HostHealth, pre-seeded with what earlier sessions learned:
+     * the process-wide shared store first (survives VPN reconnects inside
+     * this process), then the persisted [initialDead] map (survives app
+     * restarts, entries younger than [DEAD_MEMORY_MS]).
+     */
+    private fun seededHealth(host: String): HostHealth {
+        val h = HostHealth()
+        synchronized(sharedHealthLock) {
+            sharedHealth[host]?.let { (state, failAt) ->
+                h.state = state
+                h.lastFailureAtMs = failAt
+            }
+        }
+        if (h.state != HostHealth.STATE_DEAD) {
+            val ts = initialDead[host]
+            if (ts != null && System.currentTimeMillis() - ts < DEAD_MEMORY_MS) {
+                h.state = HostHealth.STATE_DEAD
+                h.lastFailureAtMs = ts
+            }
+        }
+        return h
+    }
+
+    /** Writes this host's current health back to the shared store (and,
+     * when it is DEAD, to the caller's persistence callback). */
+    private fun rememberHealth(host: String) {
+        val h = healthMap[host] ?: return
+        synchronized(sharedHealthLock) {
+            sharedHealth[host] = h.state to h.lastFailureAtMs
+        }
+        if (h.state == HostHealth.STATE_DEAD) {
+            try { onDeadHost?.invoke(host, h.lastFailureAtMs) } catch (t: Throwable) { /* persistence must never break dialing */ }
+        }
+    }
 
     /** Manual mode: the user pinned one server (profile lbEnabled == false). */
     private val manualMode: Boolean get() = !lbProfile.lbEnabled
@@ -147,7 +204,7 @@ class LoadBalanceDialer(
             protocol = effectiveProtocol(),
             address = address,
             port = port,
-            sni = lbProfile.sniOverride.ifBlank { address },
+            sni = lbProfile.sniOverride.ifBlank { server.host },
             host = lbProfile.hostOverride.ifBlank { server.host }
         )
     }
@@ -158,11 +215,19 @@ class LoadBalanceDialer(
 
     /** Marks a host DEAD right now (dial failure, stream error, mux death). */
     private fun markFailed(host: String) {
+        // Once this dialer is closed (session teardown), failures are OUR
+        // OWN doing — force-closed streams, interrupted probes — and must
+        // never be recorded: a disconnect used to mark the very hosts the
+        // session was using as DEAD and persist that for 24 h, so the NEXT
+        // connect (e.g. right after switching profiles) started with a
+        // poisoned fleet and stalled while health re-converged.
+        if (closed) return
         if (manualMode) return
         val h = healthOf(host)
         h.state = HostHealth.STATE_DEAD
         h.lastFailureAtMs = System.currentTimeMillis()
         h.consecutiveFailures++
+        rememberHealth(host)
     }
 
     /** A successful dial: clears the failure count; a DEAD host revives. */
@@ -170,6 +235,7 @@ class LoadBalanceDialer(
         val h = healthOf(host)
         h.consecutiveFailures = 0
         if (h.state == HostHealth.STATE_DEAD) h.state = HostHealth.STATE_ALIVE
+        rememberHealth(host)
     }
 
     /** Logs "server X mati, pindah ke Y" once, when traffic lands elsewhere. */
@@ -181,6 +247,7 @@ class LoadBalanceDialer(
 
     /** A stream/channel belonging to [server] errored: host is dead, effective now. */
     private fun onStreamError(server: LbServer) {
+        if (closed) return // teardown noise, see markFailed
         if (!manualMode) {
             val wasDead = healthOf(server.host).state == HostHealth.STATE_DEAD
             markFailed(server.host)
@@ -240,6 +307,7 @@ class LoadBalanceDialer(
                     log("LB: server ${server.host} hidup lagi (${ms} ms)")
                 }
             } catch (t: Throwable) {
+                if (closed) return // probe raced the teardown; not evidence
                 h.state = HostHealth.STATE_DEAD
                 h.lastFailureAtMs = System.currentTimeMillis()
                 h.consecutiveFailures++
@@ -247,6 +315,8 @@ class LoadBalanceDialer(
                     log("LB: server ${server.host} mati (probe gagal)")
                 }
             }
+            if (closed) return
+            rememberHealth(server.host)
         }
     }
 
@@ -254,30 +324,51 @@ class LoadBalanceDialer(
     // Selection
     // ------------------------------------------------------------------
 
+    @Volatile private var lastFirstHost: String? = null
+
     /**
-     * Hosts in dial order: rotated round-robin within each health tier —
-     * ALIVE first, then UNKNOWN, then DEAD as a last resort.
+     * Hosts in dial order. The FIRST candidate advances one step per
+     * dial through the primary tier (ALIVE hosts; UNKNOWN when none are
+     * alive yet), cyclically in server-list order — so concurrent flows
+     * spread evenly (50:50, 33:33:33, ...) across the healthy fleet
+     * instead of piling onto one host. The remaining hosts follow in
+     * tier order as failover candidates; DEAD hosts are last resort.
      */
     private fun orderedCandidates(start: Int): List<LbServer> {
         manualServer()?.let { return listOf(it) }
         if (servers.isEmpty()) return emptyList()
-        val n = servers.size
-        val s = Math.floorMod(start, n)
-        val rotated = (0 until n).map { servers[(s + it) % n] }
-        val alive = rotated.filter { healthOf(it.host).state == HostHealth.STATE_ALIVE }
-        val unknown = rotated.filter { healthOf(it.host).state == HostHealth.STATE_UNKNOWN }
-        val dead = rotated.filter { healthOf(it.host).state == HostHealth.STATE_DEAD }
-        return alive + unknown + dead
+        val alive = servers.filter { healthOf(it.host).state == HostHealth.STATE_ALIVE }
+        val unknown = servers.filter { healthOf(it.host).state == HostHealth.STATE_UNKNOWN }
+        val dead = servers.filter { healthOf(it.host).state == HostHealth.STATE_DEAD }
+        val primary = if (alive.isNotEmpty()) alive else unknown
+        if (primary.isEmpty()) {
+            val n = servers.size
+            val s = Math.floorMod(start, n)
+            return (0 until n).map { servers[(s + it) % n] }
+        }
+        val primaryHosts = primary.map { it.host }.toSet()
+        val lastIdx = servers.indexOfFirst { it.host == lastFirstHost }
+        var first: LbServer? = null
+        for (step in 1..servers.size) {
+            val cand = servers[Math.floorMod(lastIdx + step, servers.size)]
+            if (cand.host in primaryHosts) { first = cand; break }
+        }
+        first = first ?: primary[0]
+        lastFirstHost = first.host
+        val rest = (alive + unknown + dead).filter { it.host != first.host }
+        return listOf(first) + rest
     }
 
     // ------------------------------------------------------------------
     // TCP
     // ------------------------------------------------------------------
 
-    override fun openTcp(host: String, port: Int): DuplexStream {
+    override fun openTcp(host: String, port: Int): DuplexStream = openTcp(host, port, ByteArray(0))
+
+    override fun openTcp(host: String, port: Int, firstPayload: ByteArray): DuplexStream {
         if (servers.isEmpty()) throw IOException("cflb: server list is empty")
         ensureProberStarted()
-        if (muxEffective()) return openTcpMux(host, port)
+        if (muxEffective()) return openTcpMux(host, port, firstPayload)
 
         val candidates = orderedCandidates(offset.getAndIncrement())
         var last: Throwable? = null
@@ -285,13 +376,13 @@ class LoadBalanceDialer(
             val dialer = innerFactory(concreteProfile(server))
             val started = System.nanoTime()
             try {
-                val stream = dialer.openTcp(host, port)
+                val stream = dialer.openTcp(host, port, firstPayload)
                 val ms = (System.nanoTime() - started) / 1_000_000
                 log("LB dial ${server.host} -> $host:$port OK ($ms ms)")
                 markOk(server.host)
                 lastSuccessfulServer = server.host
                 logSwitchIfPending(server.host)
-                return wrapStream(server, stream)
+                return wrapStream(server, stream, firstPayload.size.toLong())
             } catch (t: Throwable) {
                 log("LB dial ${server.host} -> $host:$port GAGAL ${t.javaClass.simpleName}: ${t.message}")
                 last = t
@@ -302,13 +393,18 @@ class LoadBalanceDialer(
     }
 
     /** Mux TCP: pin one host per session; rebuild transparently when it dies. */
-    private fun openTcpMux(host: String, port: Int): DuplexStream {
+    private fun openTcpMux(host: String, port: Int, firstPayload: ByteArray): DuplexStream {
+        ensureMuxWatchdogStarted()
         synchronized(sessionLock) {
             val pinned = sessionDialer
             if (pinned != null && sessionProbed) {
                 try {
-                    val stream = pinned.openTcp(host, port)
-                    return wrapStream(sessionServer!!, stream)
+                    val stream = pinned.openTcp(host, port, firstPayload)
+                    return wrapStream(
+                        sessionServer!!, stream, firstPayload.size.toLong(),
+                        onUp = { muxLastUpMs = System.currentTimeMillis() },
+                        onDown = { muxLastDownMs = System.currentTimeMillis() }
+                    )
                 } catch (t: Throwable) {
                     // The shared mux connection is dead: mark the host and
                     // fall through to a rebuild on the next live host.
@@ -323,8 +419,69 @@ class LoadBalanceDialer(
                     sessionProbed = false
                 }
             }
-            val (server, stream) = buildSessionLocked { it.openTcp(host, port) }
-            return wrapStream(server, stream)
+            val (server, stream) = buildSessionLocked { it.openTcp(host, port, firstPayload) }
+            return wrapStream(
+                server, stream, firstPayload.size.toLong(),
+                onUp = { muxLastUpMs = System.currentTimeMillis() },
+                onDown = { muxLastDownMs = System.currentTimeMillis() }
+            )
+        }
+    }
+
+    /**
+     * Drops the pinned mux session (marking its host DEAD so the rebuild
+     * rotates) — the self-healing half of mux mode. Called by the stall
+     * watchdog and by the VPN service when its through-the-dialer
+     * self-test fails. No-op when no session is pinned. Existing streams
+     * EOF as their client closes; the next flow rebuilds on a live host.
+     */
+    fun resetMuxSession(reason: String) {
+        synchronized(sessionLock) {
+            val server = sessionServer ?: return
+            val dialer = sessionDialer ?: return
+            log("LB: sesi mux ke ${server.host} dibangun ulang ($reason)")
+            markFailed(server.host)
+            pendingSwitchFrom = server.host
+            try { dialer.close() } catch (t: Throwable) { /* ignore */ }
+            sessionDialer = null
+            sessionServer = null
+            sessionProbed = false
+            muxSessionBuiltMs = 0L
+            muxLastUpMs = 0L
+            muxLastDownMs = 0L
+        }
+    }
+
+    /** Stall predicate (session-wide): something was uploaded after the
+     * last downstream byte (or after the session was built), and
+     * downstream has now been silent for [stallMs]. Session-wide on
+     * purpose: with many flows sharing the session, SOME downstream must
+     * arrive within the window on a healthy session, while long-poll
+     * flows alone never trigger it (their lastUp precedes lastDown). */
+    internal fun muxWedged(now: Long, builtAt: Long, lastUp: Long, lastDown: Long, stallMs: Long): Boolean {
+        if (builtAt <= 0L) return false
+        val downRef = maxOf(lastDown, builtAt)
+        return lastUp > downRef && now - downRef >= stallMs
+    }
+
+    private fun ensureMuxWatchdogStarted() {
+        if (closed || !muxEffective()) return
+        synchronized(sessionLock) {
+            if (muxWatchdogThread != null || closed) return
+            muxWatchdogThread = Thread({
+                while (!closed) {
+                    try { Thread.sleep(4_000) } catch (e: InterruptedException) { break }
+                    if (closed) break
+                    if (sessionDialer != null && sessionProbed &&
+                        muxWedged(
+                            System.currentTimeMillis(),
+                            muxSessionBuiltMs, muxLastUpMs, muxLastDownMs, MUX_STALL_MS
+                        )
+                    ) {
+                        resetMuxSession("download diam >${MUX_STALL_MS / 1000} dtk padahal ada upload — sesi macet")
+                    }
+                }
+            }, "d2xray-mux-watchdog").apply { isDaemon = true; start() }
         }
     }
 
@@ -345,6 +502,9 @@ class LoadBalanceDialer(
                 sessionDialer = dialer
                 sessionServer = server
                 sessionProbed = true
+                muxSessionBuiltMs = System.currentTimeMillis()
+                muxLastUpMs = muxSessionBuiltMs // the probing stream itself carried a payload
+                muxLastDownMs = 0L
                 markOk(server.host)
                 lastSuccessfulServer = server.host
                 logSwitchIfPending(server.host)
@@ -359,6 +519,38 @@ class LoadBalanceDialer(
         throw last ?: IOException("cflb: all ${servers.size} servers failed (mux)")
     }
 
+    /**
+     * Chooses the server the session's UDP/DNS channel pins to, by PROBING
+     * the candidates in health order and taking the first that answers a
+     * real WS handshake. The old behaviour — pin to the first candidate in
+     * list order, unprobed — put the channel on cfwv2ray-mod.pages.dev (a
+     * zombie that accepts TCP+TLS but fails the WS upgrade) at every cold
+     * start, because it is first in the server list; every DNS query then
+     * paid a failed handshake plus a TCP fallback until the prober sorted
+     * the fleet out minutes later (the "no internet at first, smooth after
+     * a few minutes" complaint, worst right after switching profiles).
+     * Probing costs one fast handshake per bad candidate, once per session.
+     * When every probe fails the first candidate is returned anyway and the
+     * channel's own error handling takes over, as before.
+     */
+    private fun pickUdpServer(): LbServer {
+        val candidates = orderedCandidates(offset.getAndIncrement())
+        for (server in candidates) {
+            if (closed) break
+            try {
+                val ms = probeFn(concreteProfile(server))
+                healthOf(server.host).lastLatencyMs = ms
+                markOk(server.host)
+                log("LB: server UDP/DNS dipilih lewat probe: ${server.host} ($ms ms)")
+                return server
+            } catch (t: Throwable) {
+                log("LB: probe UDP ke ${server.host} gagal: ${t.javaClass.simpleName}: ${t.message}")
+                markFailed(server.host)
+            }
+        }
+        return candidates.first()
+    }
+
     // ------------------------------------------------------------------
     // UDP
     // ------------------------------------------------------------------
@@ -367,33 +559,43 @@ class LoadBalanceDialer(
         if (servers.isEmpty()) throw IOException("cflb: server list is empty")
         ensureProberStarted()
         if (muxEffective()) {
+            // UDP NEVER rides the mux session on this fleet: the Worker's
+            // mux-UDP path is a black hole (its UDP relay is dead), while
+            // plain VLESS UDP gets the working DoH treatment for port 53.
+            // Riding mux made DNS starve ~15 s into every mux session.
+            // Use a dedicated inner dialer whose profile has mux disabled
+            // (its own WS connection, VLESS cmd-2 UDP). The dialer is
+            // stateless for UDP — every channel lazily connects on first
+            // send — so it can be cached and shared by all UDP flows.
             synchronized(sessionLock) {
-                val pinned = sessionDialer
-                if (pinned != null) {
-                    try {
-                        return wrapChannel(sessionServer!!, pinned.openUdpChannel())
-                    } catch (t: Throwable) {
-                        val dead = sessionServer
-                        if (dead != null) {
-                            markFailed(dead.host)
-                            pendingSwitchFrom = dead.host
-                        }
-                        try { pinned.close() } catch (ignored: Throwable) { /* ignore */ }
-                        sessionDialer = null
-                        sessionServer = null
-                        sessionProbed = false
-                    }
-                }
-                val (server, channel) = buildSessionLocked { it.openUdpChannel() }
-                return wrapChannel(server, channel)
+                muxUdpDialer?.let { return wrapChannel(muxUdpServer!!, it.openUdpChannel()) }
+            }
+            // Probe-pick ONLY when no dialer is cached. (v0.4.3–v0.4.6 ran
+            // the pick before this check, so EVERY new UDP flow — every
+            // DNS query from a fresh source port — paid a 100–1300 ms
+            // probe on the TUN reader thread and the whole connection
+            // felt slow. The pick must happen once per dialer lifetime.)
+            val picked = pickUdpServer()
+            synchronized(sessionLock) {
+                muxUdpDialer?.let { return wrapChannel(muxUdpServer!!, it.openUdpChannel()) }
+                val server = picked
+                val dialer = innerFactory(concreteProfile(server).copy(mux = false))
+                muxUdpDialer = dialer
+                muxUdpServer = server
+                log("LB: UDP/DNS lewat koneksi non-mux ke ${server.host} (mux khusus TCP)")
+                return wrapChannel(server, dialer.openUdpChannel())
             }
         }
-        // Non-mux: one current inner dialer for all channels (selection by
-        // the health ordering on first use). Channel creation is lazy for
-        // VLESS, so no probe is possible at open time.
+        // Non-mux: one current inner dialer for all channels, chosen by
+        // pickUdpServer() the first time (and again only after a channel
+        // error retires it) — never re-probed while a dialer is cached.
         synchronized(sessionLock) {
             udpDialer?.let { return wrapChannel(udpServer!!, it.openUdpChannel()) }
-            val server = orderedCandidates(offset.getAndIncrement()).first()
+        }
+        val picked = pickUdpServer()
+        synchronized(sessionLock) {
+            udpDialer?.let { return wrapChannel(udpServer!!, it.openUdpChannel()) }
+            val server = picked
             val dialer = innerFactory(concreteProfile(server))
             udpDialer = dialer
             udpServer = server
@@ -407,7 +609,13 @@ class LoadBalanceDialer(
     // Stream / channel wrappers: errors mark the host dead immediately
     // ------------------------------------------------------------------
 
-    private fun wrapStream(server: LbServer, delegate: DuplexStream): DuplexStream {
+    private fun wrapStream(
+        server: LbServer,
+        delegate: DuplexStream,
+        initialBytes: Long = 0,
+        onUp: (() -> Unit)? = null,
+        onDown: (() -> Unit)? = null
+    ): DuplexStream {
         return object : DuplexStream {
             // A stream that already moved data and then errors was almost
             // certainly torn down by the app itself (RST/FIN on a speculative
@@ -416,12 +624,13 @@ class LoadBalanceDialer(
             // host DEAD for that made servers flap mati/hidup every few
             // seconds. Only a stream that dies with ZERO bytes moved is
             // real evidence against the host.
-            private var bytesMoved = 0L
+            private var bytesMoved = initialBytes
 
             override fun send(data: ByteArray) {
                 try {
                     delegate.send(data)
                     bytesMoved += data.size
+                    onUp?.invoke()
                 } catch (t: Throwable) {
                     if (bytesMoved == 0L) onStreamError(server)
                     throw t
@@ -431,7 +640,10 @@ class LoadBalanceDialer(
             override fun receive(): ByteArray? {
                 try {
                     val chunk = delegate.receive()
-                    if (chunk != null) bytesMoved += chunk.size
+                    if (chunk != null) {
+                        bytesMoved += chunk.size
+                        onDown?.invoke()
+                    }
                     return chunk
                 } catch (t: Throwable) {
                     if (bytesMoved == 0L) onStreamError(server)
@@ -476,20 +688,44 @@ class LoadBalanceDialer(
         closed = true
         proberThread?.interrupt()
         proberThread = null
+        muxWatchdogThread?.interrupt()
+        muxWatchdogThread = null
         synchronized(sessionLock) {
             try { sessionDialer?.close() } catch (t: Throwable) { /* ignore */ }
             try { udpDialer?.close() } catch (t: Throwable) { /* ignore */ }
+            try { muxUdpDialer?.close() } catch (t: Throwable) { /* ignore */ }
             sessionDialer = null
             udpDialer = null
+            muxUdpDialer = null
             sessionServer = null
             udpServer = null
+            muxUdpServer = null
             sessionProbed = false
         }
     }
 
     companion object {
         const val PROBE_INTERVAL_MS = 30_000L
+        const val MUX_STALL_MS = 15_000L
         const val PROBE_TIMEOUT_MS = 6_000
+
+        /** How long a persisted dead-host marking stays trusted. */
+        const val DEAD_MEMORY_MS = 24 * 3600_000L
+
+        /** Process-wide health memory shared by every dialer instance:
+         * host -> (state, lastFailureAtMs). A VPN reconnect creates a new
+         * dialer; without this, every connect re-learned from zero which
+         * hosts are dead, and the first flows of every session paid for
+         * that discovery with stalls. */
+        private val sharedHealthLock = Object()
+        private val sharedHealth = HashMap<String, Pair<Int, Long>>()
+
+        /** Test-only escape hatch: clears the process-wide health memory
+         * so independent test fleets in one process do not poison each
+         * other. Production code never calls this. */
+        fun resetSharedHealthForTests() {
+            synchronized(sharedHealthLock) { sharedHealth.clear() }
+        }
 
         /**
          * The production probe: TCP connect (+ TLS) and the full WebSocket

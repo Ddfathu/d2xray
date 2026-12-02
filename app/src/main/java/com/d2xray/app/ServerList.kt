@@ -84,24 +84,39 @@ object ServerList {
     }
 
     /**
-     * Fresh fetch with cache fallback. [loadCache] / [saveCache] abstract the
-     * storage so the fallback logic itself is JVM-testable; the Context
-     * overload below wires them to SharedPreferences.
+     * The server list for a connect: the locally saved list, full stop.
+     *
+     * The list is downloaded exactly once (the first connect, when no
+     * local copy exists yet) and after that ONLY when the user presses
+     * UPDATE SERVER in the profile editor — a connect itself never touches
+     * the network for the list. This is deliberate (user's call, and the
+     * DarkTunnel model): on bug-quota SIMs the direct fetch is blackholed
+     * until the tunnel is up, so any download at connect time — foreground
+     * or background — is wasted work that can only slow or break startup.
+     *
+     * With an empty cache this fetches synchronously, saves the result
+     * locally, and propagates the failure when the fetch fails too (the
+     * caller then falls back to the APK-bundled list).
      */
     fun fetchList(
         url: String,
         loadCache: () -> List<LbServer>,
         saveCache: (List<LbServer>) -> Unit
     ): Result {
-        try {
-            val fresh = fetchRemote(url)
-            try { saveCache(fresh) } catch (t: Throwable) { /* cache write is best-effort */ }
-            return Result(fresh, fromCache = false)
-        } catch (t: Throwable) {
-            val cached = try { loadCache() } catch (ignored: Throwable) { emptyList() }
-            if (cached.isNotEmpty()) return Result(cached, fromCache = true)
-            throw IOException("Server list fetch failed and no cache for $url: ${t.message}", t)
-        }
+        val cached = try { loadCache() } catch (ignored: Throwable) { emptyList() }
+        if (cached.isNotEmpty()) return Result(cached, fromCache = true)
+        val fresh = fetchRemote(url)
+        try { saveCache(fresh) } catch (t: Throwable) { /* cache write is best-effort */ }
+        return Result(fresh, fromCache = false)
+    }
+
+    /** Persists [servers] as the cached list for [url] (same key the
+     * Context fetchList overload reads). Used to seed the cache from the
+     * APK-bundled fallback list on a cold start. */
+    fun saveCache(context: Context, url: String, servers: List<LbServer>) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = CACHE_KEY_PREFIX + cacheKeySuffix(url)
+        prefs.edit().putString(key, servers.joinToString("\n") { it.toLine() }).apply()
     }
 
     /** Context overload: cache lives in the app's SharedPreferences, keyed per URL. */

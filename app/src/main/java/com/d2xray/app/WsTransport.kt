@@ -57,6 +57,10 @@ class WsTransport(
 
     fun connect() {
         val plain = Socket()
+        // TCP_NODELAY: without it, Nagle holds every small WebSocket frame
+        // (the proxy header, TLS records) up to ~200 ms waiting to batch —
+        // handshakes turned into multi-second crawls. Xray sets this too.
+        plain.tcpNoDelay = true
         // Loop-safety hook for the VPN service: protect() must run BEFORE
         // connect() so the proxy's own traffic never enters its own TUN.
         // A protect() refusal is NOT fatal here: the VPN Builder already
@@ -71,11 +75,20 @@ class WsTransport(
         }
         plain.connect(InetSocketAddress(host, port), connectTimeoutMs)
         val sock: Socket = if (useTls) wrapTls(plain) else plain
-        sock.soTimeout = readTimeoutMs
+        // The WS upgrade read is part of SETUP: bound it by the connect
+        // timeout, not by the data-phase read timeout. With the old code
+        // (readTimeoutMs = 0 here) a host that accepted TCP+TLS but then
+        // stalled the upgrade blocked the dial FOREVER — the LB failover
+        // loop only advances when a dial throws, so one hung candidate
+        // froze the flow (and, at connect time, half the app's flows)
+        // for minutes. The data-phase timeout applies only once the
+        // tunnel is actually established.
+        sock.soTimeout = connectTimeoutMs
         socket = sock
         input = sock.getInputStream()
         output = sock.getOutputStream()
         handshake()
+        sock.soTimeout = readTimeoutMs
         isOpen = true
     }
 
@@ -94,6 +107,10 @@ class WsTransport(
         }
         params.applicationProtocols = arrayOf("http/1.1")
         ssl.sslParameters = params
+        // Bound the TLS handshake itself: before this, the socket had no
+        // read timeout during startHandshake(), so a peer that accepted
+        // TCP but stalled TLS hung connect() indefinitely (see connect()).
+        ssl.soTimeout = connectTimeoutMs
         ssl.startHandshake()
         return ssl
     }

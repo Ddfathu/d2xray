@@ -60,6 +60,10 @@ class ProfileEditActivity : Activity() {
         val credentialLabel = if (p.protocol == "trojan") "Password" else "UUID"
         val credential = form.field(credentialLabel, p.credential)
 
+        // The engine switch + Mihomo config source live in the global
+        // Settings (PENGATURAN in the bottom bar) since v0.4.2 — they
+        // used to sit here, where the LB form never rendered them.
+
         var alterId: EditText? = null
         var vmessSecurity: Spinner? = null
         var flow: EditText? = null
@@ -80,7 +84,46 @@ class ProfileEditActivity : Activity() {
         }
 
         form.section("Transport")
-        form.fixedValue("Network", "ws (WebSocket)")
+        var networkSpinner: Spinner? = null
+        var dnsttDomain: EditText? = null
+        var dnsttResolvers: EditText? = null
+        var dnsttTransport: Spinner? = null
+        var dnsttQtype: Spinner? = null
+        var dnsttPubKey: EditText? = null
+        if (p.protocol == "vless") {
+            networkSpinner = form.spinner(
+                "Network",
+                VLESS_NETWORKS,
+                VLESS_NETWORKS.indexOf(p.network).coerceAtLeast(0)
+            )
+            val dnsttBox = form.group()
+            form.sectionInto(dnsttBox, "DNSTT (SlowDNS)")
+            dnsttDomain = form.fieldInto(dnsttBox, "Domain NS (kosong = alamat)", p.dnsttDomain.ifBlank { p.address })
+            dnsttResolvers = form.fieldInto(dnsttBox, "Resolvers / endpoint DNS (tempat query dikirim)", p.dnsttResolvers)
+            dnsttTransport = form.spinnerInto(
+                dnsttBox, "Transport DNS", DNSTT_TRANSPORTS,
+                DNSTT_TRANSPORTS.indexOf(p.dnsttTransport).coerceAtLeast(0)
+            )
+            dnsttQtype = form.spinnerInto(
+                dnsttBox, "QType", DNSTT_QTYPES,
+                DNSTT_QTYPES.indexOf(p.dnsttQtype.uppercase()).coerceAtLeast(0)
+            )
+            dnsttPubKey = form.fieldInto(dnsttBox, "PubKey server (opsional, 64 hex — kosong = keyless)", p.dnsttPubKey)
+            fun refreshDnsttVisibility() {
+                val net = VLESS_NETWORKS.getOrElse(networkSpinner.selectedItemPosition) { "ws" }
+                dnsttBox.visibility = if (net == "dnstt") View.VISIBLE else View.GONE
+            }
+            networkSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    refreshDnsttVisibility()
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+            refreshDnsttVisibility()
+        } else {
+            form.fixedValue("Network", "ws (WebSocket)")
+        }
         val host = form.field("Host (header WS)", p.host)
         val path = form.field("Path", p.path)
 
@@ -121,7 +164,20 @@ class ProfileEditActivity : Activity() {
             p.address = addr
             p.port = portNum
             p.credential = cred
-            p.network = "ws"
+
+            val net = if (p.protocol == "vless" && networkSpinner != null) {
+                VLESS_NETWORKS.getOrElse(networkSpinner.selectedItemPosition) { "ws" }
+            } else {
+                "ws"
+            }
+            p.network = net
+            if (net == "dnstt") {
+                p.dnsttDomain = dnsttDomain?.text.toString().trim()
+                p.dnsttResolvers = dnsttResolvers?.text.toString().trim().ifEmpty { "8.8.8.8:53" }
+                p.dnsttTransport = DNSTT_TRANSPORTS.getOrElse(dnsttTransport?.selectedItemPosition ?: 0) { "udp" }
+                p.dnsttQtype = DNSTT_QTYPES.getOrElse(dnsttQtype?.selectedItemPosition ?: 0) { "TXT" }
+                p.dnsttPubKey = dnsttPubKey?.text.toString().trim()
+            }
             if (p.protocol == "vmess") {
                 p.alterId = alterId?.text.toString().trim().toIntOrNull() ?: 0
                 p.vmessSecurity = VMESS_SECURITIES.getOrElse(vmessSecurity?.selectedItemPosition ?: 0) { "auto" }
@@ -131,7 +187,9 @@ class ProfileEditActivity : Activity() {
             }
             p.host = host.text.toString().trim()
             p.path = path.text.toString().trim().ifEmpty { "/" }
-            p.security = if (tls.isChecked) "tls" else "none"
+            // DNSTT carries no TLS layer of its own here (Deem configs use
+            // security "none"); the WS TLS toggle only applies to ws.
+            p.security = if (net == "dnstt") "none" else if (tls.isChecked) "tls" else "none"
             p.sni = sni.text.toString().trim()
             p.alpn = alpn.text.toString().trim()
             p.mux = mux.isChecked && p.protocol != "trojan"
@@ -155,9 +213,27 @@ class ProfileEditActivity : Activity() {
             LB_PROTOCOLS.indexOf(p.lbProtocol).coerceAtLeast(0)
         )
         val listUrl = form.field("URL daftar server (server.txt)", p.listUrl, maxLines = 2)
+        // Manual refresh of the server list: the list is downloaded once
+        // (first connect) and then ONLY here, on demand — connecting never
+        // downloads it (see ServerList.fetchList). The result is saved to
+        // the same local cache the VPN service reads.
+        form.saveButton("UPDATE SERVER (unduh & simpan daftar terbaru)") {
+            val url = listUrl.text.toString().trim().ifBlank { ServerList.DEFAULT_LIST_URL }
+            toast("Mengunduh daftar server…")
+            Thread {
+                try {
+                    val servers = ServerList.fetchRemote(url)
+                    ServerList.saveCache(this, url, servers)
+                    D2Log.add("LB: daftar server diperbarui manual — ${servers.size} server tersimpan")
+                    runOnUiThread { toast("Daftar server diperbarui: ${servers.size} server tersimpan") }
+                } catch (t: Throwable) {
+                    runOnUiThread { toast("Gagal update server: ${t.message}") }
+                }
+            }.start()
+        }
         val credential = form.field("UUID / Password (dipakai semua server di daftar)", p.credential)
         val dial = form.field("Alamat dial / bug (kosong = server dari daftar)", p.dialOverride)
-        val sni = form.field("SNI (kosong = host yang di-dial)", p.sniOverride)
+        val sni = form.field("SNI (kosong = host server dari daftar)", p.sniOverride)
         val host = form.field("Host header WS (kosong = server dari daftar, bergantian)", p.hostOverride)
         val port = form.field("Port", p.port.toString(), number = true)
         val path = form.field("Path", p.path)
@@ -296,8 +372,10 @@ class ProfileEditActivity : Activity() {
 
         fun rootView(): View = scroll
 
-        fun section(label: String) {
-            column.addView(TextView(column.context).apply {
+        fun section(label: String) = sectionInto(column, label)
+
+        fun sectionInto(parent: LinearLayout, label: String) {
+            parent.addView(TextView(column.context).apply {
                 text = label
                 textSize = 15f
                 setTypeface(typeface, Typeface.BOLD)
@@ -305,8 +383,26 @@ class ProfileEditActivity : Activity() {
             })
         }
 
-        fun field(label: String, initial: String, number: Boolean = false, maxLines: Int = 1): EditText {
-            column.addView(TextView(column.context).apply {
+        /** An empty vertical container appended to the form (for toggleable sections). */
+        fun group(): LinearLayout {
+            val box = LinearLayout(column.context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            column.addView(
+                box,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            return box
+        }
+
+        fun field(label: String, initial: String, number: Boolean = false, maxLines: Int = 1): EditText =
+            fieldInto(column, label, initial, number, maxLines)
+
+        fun fieldInto(parent: LinearLayout, label: String, initial: String, number: Boolean = false, maxLines: Int = 1): EditText {
+            parent.addView(TextView(column.context).apply {
                 text = label
                 textSize = 12f
                 setPadding(0, 14, 0, 0)
@@ -316,7 +412,7 @@ class ProfileEditActivity : Activity() {
                 this.maxLines = maxLines
                 if (number) inputType = InputType.TYPE_CLASS_NUMBER
             }
-            column.addView(
+            parent.addView(
                 edit,
                 LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -338,8 +434,11 @@ class ProfileEditActivity : Activity() {
             })
         }
 
-        fun spinner(label: String, items: List<String>, selected: Int): Spinner {
-            column.addView(TextView(column.context).apply {
+        fun spinner(label: String, items: List<String>, selected: Int): Spinner =
+            spinnerInto(column, label, items, selected)
+
+        fun spinnerInto(parent: LinearLayout, label: String, items: List<String>, selected: Int): Spinner {
+            parent.addView(TextView(column.context).apply {
                 text = label
                 textSize = 12f
                 setPadding(0, 14, 0, 0)
@@ -352,7 +451,7 @@ class ProfileEditActivity : Activity() {
                 )
                 setSelection(selected)
             }
-            column.addView(
+            parent.addView(
                 spinner,
                 LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -393,6 +492,9 @@ class ProfileEditActivity : Activity() {
     companion object {
         const val EXTRA_INDEX = "index"
         private val VMESS_SECURITIES = listOf("auto", "aes-128-gcm", "chacha20-poly1305")
+        private val VLESS_NETWORKS = listOf("ws", "dnstt")
+        private val DNSTT_TRANSPORTS = listOf("udp", "tcp", "tls", "http")
+        private val DNSTT_QTYPES = listOf("TXT", "SPF")
         private val LB_PROTOCOLS = listOf("vless", "vmess", "trojan")
         private val LB_PROTOCOL_LABELS = listOf("VLESS", "VMess", "Trojan")
     }
