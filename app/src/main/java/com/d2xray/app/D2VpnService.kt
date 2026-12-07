@@ -3,6 +3,7 @@ package com.d2xray.app
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
@@ -47,9 +48,13 @@ class D2VpnService : VpnService() {
         private const val CHANNEL_ID = "d2xray"
         private const val NOTIFICATION_ID = 1
 
-        private const val SELF_TEST_TCP_TIMEOUT_MS = 8_000L
+        private const val SELF_TEST_TCP_TIMEOUT_MS = 6_000L
         private const val SELF_TEST_DNS_TIMEOUT_MS = 6_000L
-        private const val SELF_TEST_INTERVAL_MS = 45_000L
+        private const val SELF_TEST_INTERVAL_MS = 20_000L
+
+        /** Consecutive failed self-tests before the connection is declared dead. */
+        private const val DEAD_TEST_STREAK = 5
+        private const val PING_STREAK_LIMIT = 2
 
         @Volatile
         var isRunning: Boolean = false
@@ -90,6 +95,19 @@ class D2VpnService : VpnService() {
         var pingResult: String? = null
             internal set
 
+        /** Latest ping in ms for the home-screen colour code:
+         *  -1 = timeout, -2 = no result yet. Set by Auto Ping and
+         *  by the manual TES PING (its 3-round average). */
+        @Volatile
+        var lastPingMs: Long = -2L
+            internal set
+
+        /** Raw ping probe URL from settings (the service refreshes
+         *  it from D2Settings; the UI sets it before a manual ping).
+         *  Parsed per probe by pingOnce. */
+        @Volatile
+        var pingUrl: String = "http://www.gstatic.com/generate_204"
+
         @Volatile
         private var pingInFlight: Boolean = false
 
@@ -127,6 +145,7 @@ class D2VpnService : VpnService() {
                         ""
                     }
                     pingResult = "Ping: " + parts.joinToString(", ") + avg
+                    lastPingMs = if (times.isNotEmpty()) times.sum() / times.size else -1L
                     D2Log.add(pingResult!!)
                 } finally {
                     pingInFlight = false
@@ -134,20 +153,34 @@ class D2VpnService : VpnService() {
             }, "d2xray-ping").apply { isDaemon = true; start() }
         }
 
-        /** One ping round: milliseconds until the first response byte, or -1. */
+        /** One ping round: milliseconds until the first response byte, or -1.
+         *  (URL parsing lives in WarmPing.kt: [parsePingUrl].) */
         private fun pingOnce(dialer: ProxyDialer): Long {
             val started = System.nanoTime()
             var stream: DuplexStream? = null
             try {
-                stream = dialer.openTcp("www.gstatic.com", 80)
-                stream.send(
-                    "GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n"
-                        .toByteArray(Charsets.US_ASCII)
-                )
+                val target = parsePingUrl(pingUrl)
+                stream = dialer.openTcp(target.host, target.port)
+                val s = stream ?: return -1L
+                val hostHeader = if (target.port == 80 || target.port == 443) {
+                    target.host
+                } else {
+                    "${target.host}:${target.port}"
+                }
+                val request = "GET ${target.path} HTTP/1.1\r\nHost: $hostHeader\r\nConnection: close\r\n\r\n"
+                    .toByteArray(Charsets.US_ASCII)
                 val holder = arrayOfNulls<ByteArray>(1)
                 val reader = Thread({
                     try {
-                        holder[0] = stream.receive()
+                        holder[0] = if (target.tls) {
+                            val tls = TlsClient(s, target.host, target.port)
+                            tls.handshake()
+                            tls.write(request)
+                            tls.read()
+                        } else {
+                            s.send(request)
+                            s.receive()
+                        }
                     } catch (t: Throwable) { /* closed on timeout */ }
                 }).apply { isDaemon = true; start() }
                 reader.join(6_000)
@@ -161,6 +194,33 @@ class D2VpnService : VpnService() {
                 return -1
             } finally {
                 try { stream?.close() } catch (t: Throwable) { /* ignore */ }
+            }
+        }
+
+        /** Fresh full probe (dial + TLS handshake on the first round
+         *  for https targets) that on success hands back a reusable
+         *  [WarmPing] for later Auto Ping rounds. Returns (first-byte
+         *  ms or -1, warm session or null). */
+        private fun pingFreshWarm(
+            dialer: ProxyDialer,
+            target: PingUrlParts,
+            key: String
+        ): Pair<Long, WarmPing?> {
+            var stream: DuplexStream? = null
+            return try {
+                stream = dialer.openTcp(target.host, target.port)
+                val s = stream ?: return Pair(-1L, null)
+                val tls = if (target.tls) TlsClient(s, target.host, target.port) else null
+                val warm = WarmPing(key, s, tls, target)
+                val ms = warm.round()
+                when {
+                    ms < 0 -> Pair(-1L, null)
+                    warm.reusable -> Pair(ms, warm)
+                    else -> Pair(ms, null)
+                }
+            } catch (t: Throwable) {
+                try { stream?.close() } catch (t2: Throwable) { /* ignore */ }
+                Pair(-1L, null)
             }
         }
 
@@ -196,10 +256,32 @@ class D2VpnService : VpnService() {
 
     @Volatile
     private var stopRequested = false
+
+    /** Set by the self-test when the connection is provably dead: closing
+     *  the TUN then ends the attempt and the supervisor rebuilds it. */
+    @Volatile
+    private var rebuildRequested = false
+
+    /** Set by the self-test on the first passing TCP test of an attempt;
+     *  the supervisor resets its backoff once a connection proved healthy. */
+    @Volatile
+    private var healthyOnce = false
     private var worker: Thread? = null
+
+    // Foreground-notification traffic updater state (last samples for
+    // the per-second rates shown in the notification).
+    private var notifUpdater: Thread? = null
+    private var lastNotifUp = 0L
+    private var lastNotifDown = 0L
+    private var lastNotifAtMs = 0L
     private var tunInterface: ParcelFileDescriptor? = null
     private var forwarder: TunForwarder? = null
     private var selfTest: Thread? = null
+    private var autoPingThread: Thread? = null
+
+    /** Latest Auto Ping outcome for the notification line ("Ping 123 ms"). */
+    @Volatile
+    private var lastPingText: String? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
@@ -226,10 +308,40 @@ class D2VpnService : VpnService() {
             isDaemon = true
             start()
         }
+        startNotificationUpdater()
         return START_STICKY
     }
 
+    /** Connection supervisor: runs one connection attempt; when it dies
+     *  on its own (fatal error, dead TUN, or the self-test declaring it
+     *  dead) and Auto Reconnect is on, waits with a growing backoff and
+     *  runs the next attempt — no manual CONNECT press needed. */
     private fun runTunnel() {
+        var attempt = 0
+        while (!stopRequested) {
+            rebuildRequested = false
+            healthyOnce = false
+            val died = runTunnelOnce()
+            if (stopRequested || !died) break
+            if (!D2Settings.autoReconnect(this)) break
+            if (healthyOnce) attempt = 0
+            attempt++
+            val delayS = minOf(5L * (1L shl minOf(attempt - 1, 4)), 60L)
+            statusText = "Terputus — menyambung ulang…"
+            startForegroundNotification(statusText)
+            D2Log.add("Auto Reconnect: menyambung ulang dalam $delayS dtk (percobaan ke-$attempt)")
+            var waitedMs = 0L
+            while (!stopRequested && waitedMs < delayS * 1000) {
+                try { Thread.sleep(1_000) } catch (e: InterruptedException) { break }
+                waitedMs += 1_000
+            }
+        }
+        if (!stopRequested) stopSelf()
+    }
+
+    /** One connection attempt. Returns true when it ended abnormally
+     *  (error or a rebuild request), false on a user-requested stop. */
+    private fun runTunnelOnce(): Boolean {
         var tunIn: FileInputStream? = null
         var tunOut: FileOutputStream? = null
         try {
@@ -240,7 +352,7 @@ class D2VpnService : VpnService() {
                 ?: throw IllegalStateException("No profile selected")
             lastError = null
             if (profile.isCloudflareLb()) {
-                D2Log.add("Menghubungkan: ${profile.displayName()} (cflb/${profile.lbProtocol}, list ${profile.listUrl}${if (profile.mux && (profile.lbProtocol == "vless" || profile.lbProtocol == "vmess")) ", mux" else ""}${if (!profile.lbEnabled) ", LB MATI — server manual: ${profile.lbManualHost.ifBlank { "(server pertama)" }}" else ""})")
+                D2Log.add("Menghubungkan: ${profile.displayName()} (cflb/${profile.lbProtocol}, list ${profile.listUrl}${if (profile.mux) ", mux" else ""}${if (!profile.lbEnabled) ", LB MATI — server manual: ${profile.lbManualHost.ifBlank { "(server pertama)" }}" else ""})")
             } else {
                 D2Log.add("Menghubungkan: ${profile.displayName()} (${profile.protocol} ${profile.address}:${profile.port}${if (profile.mux) ", mux" else ""})")
             }
@@ -313,7 +425,7 @@ class D2VpnService : VpnService() {
                 .addRoute("::", 0)
                 .addDnsServer(dns1)
                 .addDnsServer(dns2)
-                .setMtu(8500)
+                .setMtu(D2Settings.tunMtu(this@D2VpnService))
                 .setBlocking(true)
                 .addDisallowedApplication(packageName)
                 .establish()
@@ -332,6 +444,8 @@ class D2VpnService : VpnService() {
                 // way, non-DNS UDP gets an instant ICMP unreachable so apps
                 // fall back to the proven TCP path.
                 fastFailNonDnsUdp = profile.isCloudflareLb() || profile.network == "dnstt",
+                rejectUdp443 = D2Settings.rejectUdp443(this@D2VpnService),
+                tunMtu = D2Settings.tunMtu(this@D2VpnService),
                 emitPacket = { packet ->
                     totalDown += packet.size
                     synchronized(outLock) {
@@ -361,14 +475,20 @@ class D2VpnService : VpnService() {
             totalUp = 0
             totalDown = 0
             pingResult = null
+            lastPingMs = -2L
+            pingUrl = D2Settings.pingUrl(this@D2VpnService)
             activeDialer = dialer
             statusText = "Menghubungkan…"
             startForegroundNotification(statusText)
-            D2Log.add("VPN up (198.18.0.1/30, mtu 8500, DNS $dns1 + $dns2) — menjalankan tes koneksi…")
+            D2Log.add("VPN up (198.18.0.1/30, mtu ${D2Settings.tunMtu(this@D2VpnService)}, DNS $dns1 + $dns2) — menjalankan tes koneksi…")
 
             // Honest status: only the self-test (through the SAME dialer
             // user traffic takes) may promote the status to "Terhubung".
             selfTest = Thread({ selfTestLoop(dialer) }, "d2xray-selftest").apply {
+                isDaemon = true
+                start()
+            }
+            autoPingThread = Thread({ autoPingLoop(dialer) }, "d2xray-autoping").apply {
                 isDaemon = true
                 start()
             }
@@ -393,6 +513,9 @@ class D2VpnService : VpnService() {
         } finally {
             selfTest?.interrupt()
             selfTest = null
+            autoPingThread?.interrupt()
+            autoPingThread = null
+            lastPingText = null
             try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (t: Throwable) { /* ignore */ }
             wakeLock = null
             try { forwarder?.stop() } catch (t: Throwable) { /* ignore */ }
@@ -406,11 +529,12 @@ class D2VpnService : VpnService() {
             isActive = false
             statusText = when {
                 stopRequested -> "Berhenti"
+                rebuildRequested -> "Terputus"
                 lastError != null -> "Gagal: $lastError"
                 else -> "Berhenti"
             }
-            if (!stopRequested) stopSelf()
         }
+        return !stopRequested && (lastError != null || rebuildRequested)
     }
 
     // ------------------------------------------------------------------
@@ -421,14 +545,43 @@ class D2VpnService : VpnService() {
     // ------------------------------------------------------------------
 
     private fun selfTestLoop(dialer: ProxyDialer) {
+        var slowStreak = 0
+        var failStreak = 0
         while (!stopRequested && isRunning) {
-            val tcpOk = tcpSelfTest(dialer)
-            if (!tcpOk) {
+            val tcpMs = tcpSelfTest(dialer)
+            val tcpOk = tcpMs >= 0
+            if (tcpOk) {
+                healthyOnce = true
+                failStreak = 0
+                // A session that merely SLOWS DOWN never trips the mux
+                // watchdog (bytes still trickle in): count slow tests and
+                // rotate the pinned session at the streak limit.
+                val lb = dialer as? LoadBalanceDialer
+                if (lb != null) {
+                    slowStreak = lb.slowStreakAfter(slowStreak, tcpMs)
+                    if (lb.shouldRotateForSlowness(slowStreak)) {
+                        lb.resetMuxSession("sesi melambat — tes koneksi $tcpMs ms, $slowStreak kali berturut-turut")
+                        slowStreak = 0
+                    }
+                }
+            } else {
+                slowStreak = 0
+                failStreak++
                 // A failed test through a pinned mux session means the
                 // session itself stopped carrying downstream: drop it so
                 // the next flows rebuild on another host instead of
                 // piling onto a wedged connection until the user notices.
                 (dialer as? LoadBalanceDialer)?.resetMuxSession("tes koneksi TCP gagal")
+                // Escalation: a long unbroken run of failures means the
+                // whole connection is dead, not just one session — close
+                // the TUN so the supervisor rebuilds it (Auto Reconnect).
+                if (failStreak >= DEAD_TEST_STREAK && !rebuildRequested &&
+                    D2Settings.autoReconnect(this@D2VpnService)
+                ) {
+                    D2Log.add("Tes koneksi gagal $failStreak kali berturut-turut — koneksi dianggap mati, dibangun ulang (Auto Reconnect)")
+                    rebuildRequested = true
+                    try { tunInterface?.close() } catch (t: Throwable) { /* ignore */ }
+                }
             }
             val dnsOk = dnsSelfTest(dialer)
             if (!stopRequested && isRunning) {
@@ -454,10 +607,103 @@ class D2VpnService : VpnService() {
         }
     }
 
+    /**
+     * Auto Ping (DarkTunnel-style keepalive): every user-set interval
+     * (default 10 s; the toggle and the interval are re-read from
+     * settings each round, so changes apply live) send one small ping
+     * THROUGH the tunnel to the user's ping URL over a kept-alive
+     * [WarmPing] connection — so the pinned mux
+     * session and the bug-front path never go cold. The latency lands
+     * in the notification and in [pingResult] for the home screen.
+     * Two failures in a row, or two slow pings in a row (the
+     * self-test's own >4 s streak rule), rotate the pinned mux
+     * session immediately instead of waiting for the 20 s self-test;
+     * whole-connection escalation stays with the self-test's
+     * dead-streak + Auto Reconnect.
+     */
+    private fun autoPingLoop(dialer: ProxyDialer) {
+        var failStreak = 0
+        var slowStreak = 0
+        var announced = false
+        var warm: WarmPing? = null
+        while (!stopRequested && isRunning) {
+            val intervalMs = D2Settings.autoPingIntervalSec(this@D2VpnService) * 1000L
+            var waited = 0L
+            while (!stopRequested && isRunning && waited < intervalMs) {
+                try {
+                    Thread.sleep(1_000)
+                } catch (e: InterruptedException) {
+                    return
+                }
+                waited += 1_000
+            }
+            if (stopRequested || !isRunning) {
+                warm?.close()
+                return
+            }
+            if (!D2Settings.autoPing(this@D2VpnService)) {
+                failStreak = 0
+                slowStreak = 0
+                lastPingText = null
+                continue
+            }
+            // Never compete with the first connect, or with a rebuild
+            // the supervisor is already running.
+            if (!healthyOnce || rebuildRequested) continue
+            pingUrl = D2Settings.pingUrl(this@D2VpnService)
+            val target = parsePingUrl(pingUrl)
+            val targetKey = "${target.host}:${target.port}${target.path}:${target.tls}"
+            var ms = -1L
+            val w = warm
+            if (w != null && w.key == targetKey) {
+                ms = w.round()
+                if (ms < 0) warm = null
+            }
+            if (ms < 0) {
+                val fresh = pingFreshWarm(dialer, target, targetKey)
+                ms = fresh.first
+                warm = fresh.second
+            }
+            if (ms >= 0) {
+                lastPingText = "Ping $ms ms"
+                pingResult = "Ping: $ms ms"
+                lastPingMs = ms
+                failStreak = 0
+                if (!announced) {
+                    D2Log.add("Auto Ping aktif — interval ${intervalMs / 1000} dtk, ping pertama $ms ms")
+                    announced = true
+                }
+                val lb = dialer as? LoadBalanceDialer
+                if (lb != null) {
+                    slowStreak = lb.slowStreakAfter(slowStreak, ms)
+                    if (lb.shouldRotateForSlowness(slowStreak)) {
+                        lb.resetMuxSession("auto-ping lambat — $ms ms, $slowStreak kali berturut-turut")
+                        slowStreak = 0
+                    }
+                } else if (ms > 4_000L) {
+                    D2Log.add("Auto Ping: lambat ($ms ms)")
+                }
+            } else {
+                lastPingText = "Ping timeout"
+                pingResult = "Ping: timeout"
+                lastPingMs = -1L
+                slowStreak = 0
+                failStreak++
+                D2Log.add("Auto Ping: GAGAL — tidak ada respons ($failStreak kali berturut-turut)")
+                if (failStreak >= PING_STREAK_LIMIT) {
+                    (dialer as? LoadBalanceDialer)
+                        ?.resetMuxSession("auto-ping gagal $failStreak kali berturut-turut")
+                    failStreak = 0
+                }
+            }
+        }
+    }
+
     /** TCP leg: GET www.gstatic.com/generate_204 through the dialer; any bytes back = pass.
      *  (example.com:80 is NOT used: the Cloudflare Worker fleet kills sessions to that
      *  target specifically — even real Xray gets zero bytes back from it.) */
-    private fun tcpSelfTest(dialer: ProxyDialer): Boolean {
+    /** Returns the round-trip ms on success, -1 on failure. */
+    private fun tcpSelfTest(dialer: ProxyDialer): Long {
         val started = System.nanoTime()
         var stream: DuplexStream? = null
         try {
@@ -472,14 +718,14 @@ class D2VpnService : VpnService() {
                 ?.let { " via LB $it" } ?: ""
             return if (first != null && first.isNotEmpty()) {
                 D2Log.add("Tes koneksi TCP: OK ($ms ms$via, respons ${first.size} byte)")
-                true
+                ms
             } else {
                 D2Log.add("Tes koneksi TCP: GAGAL — tidak ada respons dalam ${SELF_TEST_TCP_TIMEOUT_MS / 1000} dtk$via")
-                false
+                -1L
             }
         } catch (t: Throwable) {
             D2Log.add("Tes koneksi TCP: GAGAL — ${t.javaClass.simpleName}: ${t.message}")
-            return false
+            return -1L
         } finally {
             try { stream?.close() } catch (t: Throwable) { /* ignore */ }
         }
@@ -596,6 +842,8 @@ class D2VpnService : VpnService() {
 
     private fun stopTunnel(reason: String) {
         stopRequested = true
+        notifUpdater?.interrupt()
+        notifUpdater = null
         selfTest?.interrupt()
         try { forwarder?.stop() } catch (t: Throwable) { /* ignore */ }
         // Closing the TUN fd unblocks the reader thread.
@@ -615,19 +863,89 @@ class D2VpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun startForegroundNotification(text: String) {
+    /** Same byte format as the home screen's traffic line. */
+    private fun fmtBytes(n: Long): String = when {
+        n < 1024 -> "$n B"
+        n < 1024 * 1024 -> String.format("%.1f KB", n / 1024.0)
+        n < 1024 * 1024 * 1024 -> String.format("%.2f MB", n / (1024.0 * 1024.0))
+        else -> String.format("%.2f GB", n / (1024.0 * 1024.0 * 1024.0))
+    }
+
+    private fun buildNotification(text: String): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, "d2xray VPN", NotificationManager.IMPORTANCE_LOW)
             )
         }
-        val notification = Notification.Builder(this, CHANNEL_ID)
+        // Tap → open the app.
+        val openIntent = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        // PUTUSKAN action → same ACTION_STOP the home button sends.
+        val stopIntent = PendingIntent.getService(
+            this, 1,
+            Intent(this, D2VpnService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("d2xray")
             .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
             .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentIntent(openIntent)
+            .addAction(0, "PUTUSKAN", stopIntent)
             .setOngoing(true)
             .build()
-        startForeground(NOTIFICATION_ID, notification)
+    }
+
+    private fun startForegroundNotification(text: String) {
+        startForeground(NOTIFICATION_ID, buildNotification(text))
+    }
+
+    /**
+     * Refreshes the foreground notification every ~2 s with the live
+     * session totals and per-second rates, replacing it in place (same
+     * channel/ID). Runs only while the tunnel is up; stopped by
+     * stopTunnel via interrupt + the stopRequested check.
+     */
+    private fun startNotificationUpdater() {
+        if (notifUpdater?.isAlive == true) return
+        lastNotifUp = totalUp
+        lastNotifDown = totalDown
+        lastNotifAtMs = System.currentTimeMillis()
+        notifUpdater = Thread({
+            while (!stopRequested) {
+                try {
+                    Thread.sleep(2_000)
+                } catch (e: InterruptedException) {
+                    break
+                }
+                if (stopRequested) break
+                val now = System.currentTimeMillis()
+                val up = totalUp
+                val down = totalDown
+                val dtSec = (now - lastNotifAtMs) / 1000.0
+                val upRate = if (dtSec > 0 && up >= lastNotifUp) ((up - lastNotifUp) / dtSec).toLong() else 0L
+                val downRate = if (dtSec > 0 && down >= lastNotifDown) ((down - lastNotifDown) / dtSec).toLong() else 0L
+                lastNotifUp = up
+                lastNotifDown = down
+                lastNotifAtMs = now
+                val pingPart = lastPingText?.let { " • $it" } ?: ""
+                val text = "$statusText • ↑ ${fmtBytes(up)} ↓ ${fmtBytes(down)}" +
+                    " • ↑ ${fmtBytes(upRate)}/s ↓ ${fmtBytes(downRate)}/s" + pingPart
+                try {
+                    getSystemService(NotificationManager::class.java)
+                        .notify(NOTIFICATION_ID, buildNotification(text))
+                } catch (t: Throwable) { /* notification is best-effort */ }
+            }
+        }, "d2xray-notif").apply {
+            isDaemon = true
+            start()
+        }
     }
 }

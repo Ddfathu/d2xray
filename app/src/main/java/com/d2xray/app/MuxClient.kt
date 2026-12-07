@@ -19,6 +19,10 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - VMess: a VmessClient after its AEAD handshake with command 0x03 and
  *     no target address; the mux frames ride the decrypted VMess chunk
  *     stream (no extra prefix). Construct with MuxClient.overVmess(profile).
+ *   - Trojan: a TrojanClient whose request target is v1.mux.cool:0 with
+ *     command TCP — the shape Xray uses, and the one the user's Worker
+ *     script routes into its mux router. Trojan has no response header,
+ *     so no prefix is stripped. Construct with MuxClient.overTrojan(profile).
  *
  * Wire format (frames, identical for both carriers):
  *   - Every frame: [2B metaLen BE][meta][if option&0x01: 2B dataLen BE][data]
@@ -425,6 +429,22 @@ class MuxClient private constructor(
          * as the mux byte stream. The VMess response header is consumed
          * inside VmessClient, so no prefix is stripped by the mux layer.
          */
+        /**
+         * Trojan carrier: opens the WebSocket and sends a Trojan request
+         * header (command TCP) whose target is v1.mux.cool:0; the mux
+         * frames follow on the same stream. No response prefix.
+         */
+        fun overTrojan(profile: Profile, log: (String) -> Unit = {}): MuxClient =
+            MuxClient({
+                val client = TrojanClient(profile)
+                client.openTcp("v1.mux.cool", 0)
+                object : DuplexStream {
+                    override fun send(data: ByteArray) = client.send(data)
+                    override fun receive(): ByteArray? = client.receive()
+                    override fun close() = client.close()
+                }
+            }, 0, log)
+
         fun overVmess(profile: Profile, log: (String) -> Unit = {}): MuxClient =
             MuxClient({
                 val client = VmessClient(profile)

@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * host (one retry) instead of surfacing the dead connection forever.
  * Switches are reported through [log] in Indonesian.
  *
- * Mux (VLESS and VMess; ignored when the inner protocol is trojan):
+ * Mux (VLESS, VMess and Trojan — Trojan rides a v1.mux.cool target):
  * multiplexing is per-connection, so one MuxClient per host would defeat
  * the sharing. With mux on, the LB dialer pins ONE host per LB-dialer
  * instance (the VPN session): the host is chosen with the same ordered
@@ -183,9 +183,9 @@ class LoadBalanceDialer(
             "vless"
         }
 
-    /** Mux exists for VLESS and VMess in this app; ignored for trojan. */
-    private fun muxEffective(): Boolean =
-        lbProfile.mux && (effectiveProtocol() == "vless" || effectiveProtocol() == "vmess")
+    /** All three protocols have mux carriers (VLESS cmd 0x03, VMess
+     *  cmd 0x03, Trojan via a v1.mux.cool request target). */
+    private fun muxEffective(): Boolean = lbProfile.mux
 
     /** The concrete per-host profile for one list entry (see class doc). */
     fun concreteProfile(server: LbServer): Profile {
@@ -419,12 +419,50 @@ class LoadBalanceDialer(
                     sessionProbed = false
                 }
             }
-            val (server, stream) = buildSessionLocked { it.openTcp(host, port, firstPayload) }
+            val (server, stream) = buildSessionLocked { candidate ->
+                // Prove the candidate session carries DOWNSTREAM before
+                // pinning it: a bug front can pass the WS handshake yet
+                // freeze the data path, and pinning such a session just
+                // moves the stall to the next host (the mod -> mod1 ->
+                // n3gy chain of 2026-12-02 13:35). A failed proof throws,
+                // so buildSessionLocked marks the host and moves on.
+                verifyMuxDownstream(candidate)
+                candidate.openTcp(host, port, firstPayload)
+            }
             return wrapStream(
                 server, stream, firstPayload.size.toLong(),
                 onUp = { muxLastUpMs = System.currentTimeMillis() },
                 onDown = { muxLastDownMs = System.currentTimeMillis() }
             )
+        }
+    }
+
+    /** Opens a throwaway stream to gstatic's generate_204 through the
+     * candidate session dialer and waits up to 3 s for any downstream
+     * byte. Throws when none arrives. (gstatic, not example.com: the
+     * fleet kills sessions to example.com specifically.) */
+    private fun verifyMuxDownstream(dialer: ProxyDialer) {
+        val vs = dialer.openTcp(
+            "www.gstatic.com", 80,
+            "GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n".toByteArray()
+        )
+        try {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val got = java.util.concurrent.atomic.AtomicBoolean(false)
+            val t = Thread {
+                try {
+                    val chunk = vs.receive()
+                    if (chunk != null && chunk.isNotEmpty()) got.set(true)
+                } catch (ignored: Throwable) { /* counted as no-downstream */ }
+                latch.countDown()
+            }
+            t.isDaemon = true
+            t.start()
+            if (!latch.await(3, java.util.concurrent.TimeUnit.SECONDS) || !got.get()) {
+                throw IllegalStateException("verifikasi downstream mux gagal: tidak ada data turun dalam 3 dtk")
+            }
+        } finally {
+            try { vs.close() } catch (ignored: Throwable) { /* ignore */ }
         }
     }
 
@@ -464,13 +502,22 @@ class LoadBalanceDialer(
         return lastUp > downRef && now - downRef >= stallMs
     }
 
+    /** Streak of consecutive slow-but-successful self-tests. A pinned mux
+     *  session that merely SLOWS DOWN never trips [muxWedged] (bytes still
+     *  trickle in), so the service counts slow tests with this and rotates
+     *  the session when [shouldRotateForSlowness] fires. */
+    internal fun slowStreakAfter(prevStreak: Int, durationMs: Long): Int =
+        if (durationMs > SLOW_TEST_MS) prevStreak + 1 else 0
+
+    internal fun shouldRotateForSlowness(streak: Int): Boolean = streak >= SLOW_STREAK_LIMIT
+
     private fun ensureMuxWatchdogStarted() {
         if (closed || !muxEffective()) return
         synchronized(sessionLock) {
             if (muxWatchdogThread != null || closed) return
             muxWatchdogThread = Thread({
                 while (!closed) {
-                    try { Thread.sleep(4_000) } catch (e: InterruptedException) { break }
+                    try { Thread.sleep(2_000) } catch (e: InterruptedException) { break }
                     if (closed) break
                     if (sessionDialer != null && sessionProbed &&
                         muxWedged(
@@ -706,7 +753,14 @@ class LoadBalanceDialer(
 
     companion object {
         const val PROBE_INTERVAL_MS = 30_000L
-        const val MUX_STALL_MS = 15_000L
+        const val MUX_STALL_MS = 8_000L
+
+        /** A self-test slower than this counts as "slow" (healthy fleet
+         *  tests land at ~0.1-2.5 s even through the bug front). */
+        const val SLOW_TEST_MS = 4_000L
+
+        /** Consecutive slow tests before the pinned session is rotated. */
+        const val SLOW_STREAK_LIMIT = 2
         const val PROBE_TIMEOUT_MS = 6_000
 
         /** How long a persisted dead-host marking stays trusted. */

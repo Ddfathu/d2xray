@@ -69,42 +69,130 @@ class ProfileDialer(
 ) : ProxyDialer {
 
     private val muxLock = Object()
-    private var mux: MuxClient? = null
+    private var muxHandle: MuxHandle? = null
+    private val retiringMuxes = mutableListOf<MuxHandle>()
+
+    private companion object {
+        /** Rotate a mux session after this many counted operations (platform cap is 50). */
+        const val MUX_OP_BUDGET = 40
+        /** A retiring mux session is force-closed this long after rotation at the latest. */
+        const val MUX_RETIRE_MAX_MS = 600_000L
+    }
     private val dialOkCount = AtomicInteger(0)
 
     private val dnsttLock = Object()
     private var dnstt: DnsttClient? = null
 
-    /** The shared mux connection (VLESS or VMess carrier), created lazily. */
-    private fun sharedMux(): MuxClient {
+    /**
+     * One mux session and its platform-budget bookkeeping.
+     *
+     * A mux WebSocket is ONE Cloudflare Worker invocation, and an
+     * invocation has a LIFETIME budget of 50 subrequests: every
+     * sub-stream's connect() and every DNS fetch on the server burns
+     * one. At the budget the server starts ENDing every NEW stream
+     * while established streams keep flowing — the classic "mux
+     * lancar tapi gak awet, lama-lama macet" jam (proven live
+     * 2026-12-07: sequential streams #1–#49 OK, #50+ all END/ERR,
+     * on both the original fleet script and the muxfix candidate).
+     * A mux session is therefore a consumable: after [MUX_OP_BUDGET]
+     * operations, NEW streams move to a fresh MuxClient (new WS =
+     * new invocation = fresh budget) and the old client drains —
+     * it is closed when its last stream ends, hard-capped so a
+     * leaked stream cannot pin it forever.
+     */
+    private class MuxHandle(val client: MuxClient) {
+        val ops = AtomicInteger(0)
+        val active = AtomicInteger(0)
+        val bornAt = System.currentTimeMillis()
+        @Volatile var retiring = false
+    }
+
+    private fun newMuxClient(): MuxClient {
+        val m = when (profile.protocol) {
+            "vless" -> MuxClient(profile, log)
+            "vmess" -> MuxClient.overVmess(profile, log)
+            "trojan" -> MuxClient.overTrojan(profile, log)
+            else -> throw IllegalArgumentException("Mux is not supported for ${profile.protocol}")
+        }
+        m.connect() // throws on failure: surfaced to the caller, no fallback
+        return m
+    }
+
+    /** The handle new streams should use; rotates when the op budget is spent. */
+    private fun muxForNewStream(): MuxHandle {
         synchronized(muxLock) {
-            mux?.let { return it }
-            val m = when (profile.protocol) {
-                "vless" -> MuxClient(profile, log)
-                "vmess" -> MuxClient.overVmess(profile, log)
-                else -> throw IllegalArgumentException("Mux is not supported for ${profile.protocol}")
+            // Reap retired handles that fully drained or overstayed.
+            val now = System.currentTimeMillis()
+            val it = retiringMuxes.iterator()
+            while (it.hasNext()) {
+                val h = it.next()
+                if (h.active.get() <= 0 || now - h.bornAt > MUX_RETIRE_MAX_MS) {
+                    try { h.client.close() } catch (t: Throwable) { /* ignore */ }
+                    it.remove()
+                }
             }
-            m.connect() // throws on failure: surfaced to the caller, no fallback
-            mux = m
-            return m
+            val cur = muxHandle
+            if (cur != null && cur.ops.get() < MUX_OP_BUDGET) return cur
+            if (cur != null) {
+                cur.retiring = true
+                retiringMuxes.add(cur)
+                log("Mux: sesi mencapai batas operasi (${cur.ops.get()}) — stream baru pindah ke sesi baru, sesi lama dibiarkan menyelesaikan stream-nya")
+            }
+            val h = MuxHandle(newMuxClient())
+            muxHandle = h
+            return h
         }
     }
 
-    private fun muxStreamAdapter(stream: MuxClient.MuxStream): DuplexStream =
-        object : DuplexStream {
-            override fun send(data: ByteArray) = stream.send(data)
-            override fun receive(): ByteArray? = stream.receive()
-            override fun close() = stream.close()
+    private fun muxStreamDone(h: MuxHandle) {
+        if (h.active.decrementAndGet() <= 0 && h.retiring) {
+            synchronized(muxLock) {
+                if (retiringMuxes.remove(h)) {
+                    try { h.client.close() } catch (t: Throwable) { /* ignore */ }
+                }
+            }
         }
+    }
+
+    private fun muxStreamAdapter(handle: MuxHandle, stream: MuxClient.MuxStream): DuplexStream {
+        handle.active.incrementAndGet()
+        val done = AtomicBoolean(false)
+        fun markDone() { if (done.compareAndSet(false, true)) muxStreamDone(handle) }
+        return object : DuplexStream {
+            override fun send(data: ByteArray) = stream.send(data)
+            override fun receive(): ByteArray? {
+                val r = stream.receive()
+                if (r == null) markDone()
+                return r
+            }
+            override fun close() {
+                try { stream.close() } finally { markDone() }
+            }
+        }
+    }
 
     private fun muxUdpChannelAdapter(): UdpChannel {
-        val session = sharedMux().openUdpSession()
+        val handle = muxForNewStream()
+        val session = handle.client.openUdpSession()
+        handle.active.incrementAndGet()
+        val done = AtomicBoolean(false)
+        fun markDone() { if (done.compareAndSet(false, true)) muxStreamDone(handle) }
         return object : UdpChannel {
-            override fun sendTo(host: String, port: Int, data: ByteArray) =
+            override fun sendTo(host: String, port: Int, data: ByteArray) {
+                // Every datagram can cost the server a subrequest (a DNS
+                // fetch); count them all — overcounting only rotates a
+                // little earlier, which is the safe direction.
+                handle.ops.incrementAndGet()
                 session.sendTo(host, port, data)
-            override fun receiveFrom(): UdpDatagram? =
-                session.receiveFrom()?.let { UdpDatagram(it.host, it.port, it.data) }
-            override fun close() = session.close()
+            }
+            override fun receiveFrom(): UdpDatagram? {
+                val r = session.receiveFrom()
+                if (r == null) markDone()
+                return r?.let { UdpDatagram(it.host, it.port, it.data) }
+            }
+            override fun close() {
+                try { session.close() } finally { markDone() }
+            }
         }
     }
 
@@ -178,7 +266,7 @@ class ProfileDialer(
             val ms = (System.nanoTime() - started) / 1_000_000
             val n = dialOkCount.incrementAndGet()
             if (n <= 3 || n % 50 == 0) {
-                val muxNote = if (profile.mux && (profile.protocol == "vless" || profile.protocol == "vmess")) "+mux" else ""
+                val muxNote = if (profile.mux) "+mux" else ""
                 log("Dial OK: ${profile.protocol}$muxNote ke $host:$port via ${profile.address}:${profile.port} ($ms ms)")
             }
             return stream
@@ -203,9 +291,11 @@ class ProfileDialer(
         }
         return when (profile.protocol) {
             "vless" -> if (profile.mux) {
-                val stream = sharedMux().openStream(host, port)
+                val handle = muxForNewStream()
+                handle.ops.incrementAndGet()
+                val stream = handle.client.openStream(host, port)
                 if (firstPayload.isNotEmpty()) stream.send(firstPayload)
-                muxStreamAdapter(stream)
+                muxStreamAdapter(handle, stream)
             } else {
                 val client = VlessClient(profile)
                 client.openTcp(host, port, firstPayload)
@@ -216,9 +306,11 @@ class ProfileDialer(
                 }
             }
             "vmess" -> if (profile.mux) {
-                val stream = sharedMux().openStream(host, port)
+                val handle = muxForNewStream()
+                handle.ops.incrementAndGet()
+                val stream = handle.client.openStream(host, port)
                 if (firstPayload.isNotEmpty()) stream.send(firstPayload)
-                muxStreamAdapter(stream)
+                muxStreamAdapter(handle, stream)
             } else {
                 val client = VmessClient(profile)
                 client.openTcp(host, port, firstPayload)
@@ -228,7 +320,13 @@ class ProfileDialer(
                     override fun close() = client.close()
                 }
             }
-            "trojan" -> {
+            "trojan" -> if (profile.mux) {
+                val handle = muxForNewStream()
+                handle.ops.incrementAndGet()
+                val stream = handle.client.openStream(host, port)
+                if (firstPayload.isNotEmpty()) stream.send(firstPayload)
+                muxStreamAdapter(handle, stream)
+            } else {
                 val client = TrojanClient(profile)
                 client.openTcp(host, port, firstPayload)
                 object : DuplexStream {
@@ -343,7 +441,9 @@ class ProfileDialer(
                     client = null
                 }
             }
-            "trojan" -> object : UdpChannel {
+            "trojan" -> if (profile.mux) {
+                muxUdpChannelAdapter()
+            } else object : UdpChannel {
                 private var client: TrojanClient? = null
                 private var boundHost = ""
                 private var boundPort = 0
@@ -387,8 +487,12 @@ class ProfileDialer(
 
     override fun close() {
         synchronized(muxLock) {
-            try { mux?.close() } catch (t: Throwable) { /* ignore */ }
-            mux = null
+            try { muxHandle?.client?.close() } catch (t: Throwable) { /* ignore */ }
+            muxHandle = null
+            for (h in retiringMuxes) {
+                try { h.client.close() } catch (t: Throwable) { /* ignore */ }
+            }
+            retiringMuxes.clear()
         }
         synchronized(dnsttLock) {
             try { dnstt?.close() } catch (t: Throwable) { /* ignore */ }
@@ -710,8 +814,24 @@ class TunForwarder(
      * works (via DoH). Fast-failing makes QUIC-first apps fall back to TCP
      * at once instead of stalling.
      */
-    private val fastFailNonDnsUdp: Boolean = false
+    private val fastFailNonDnsUdp: Boolean = false,
+    /**
+     * When true (the default, and a user setting), UDP to port 443 —
+     * QUIC — is fast-failed even on profiles whose UDP otherwise flows,
+     * so every app uses TCP. Turn it off only for servers that relay
+     * UDP natively (e.g. a VPS): the Cloudflare Worker fleet cannot
+     * emit UDP at all, so QUIC there dies silently instead.
+     */
+    private val rejectUdp443: Boolean = true,
+    /**
+     * TUN MTU (user setting). The TCP stack's MSS follows it (MTU - 40).
+     * Default 8500 (fewer, bigger segments); 1500 is the conservative
+     * value every inject app uses — big segments can stall some apps
+     * on lossy mobile paths.
+     */
+    private val tunMtu: Int = 8500
 ) {
+    private val mss: Int = (tunMtu - 40).coerceAtLeast(536)
     private val udpBlockLogCount = AtomicInteger(0)
     private val tcpFlows = ConcurrentHashMap<FlowKey, TcpFlow>()
     private val udpFlows = ConcurrentHashMap<FlowKey, UdpFlow>()
@@ -986,7 +1106,7 @@ class TunForwarder(
         private val closeMarker = ByteArray(0)
 
         fun sendSynAck() {
-            val mssOption = byteArrayOf(2, 4, ((MSS ushr 8) and 0xFF).toByte(), (MSS and 0xFF).toByte())
+            val mssOption = byteArrayOf(2, 4, ((mss ushr 8) and 0xFF).toByte(), (mss and 0xFF).toByte())
             emit(buildTcpPacket(key.dstIp, key.srcIp, key.dstPort, key.srcPort,
                 ourIsn, clientNext, TCP_SYN or TCP_ACK, ByteArray(0), mssOption))
         }
@@ -1091,7 +1211,7 @@ class TunForwarder(
                     if (chunkNo <= 6) trace("down chunk#$chunkNo ${chunk.size}B total=$downBytes")
                     var off = 0
                     while (off < chunk.size) {
-                        val n = minOf(MSS, chunk.size - off)
+                        val n = minOf(mss, chunk.size - off)
                         val part = chunk.copyOfRange(off, off + n)
                         synchronized(lock) {
                             if (closed) return
@@ -1287,9 +1407,15 @@ class TunForwarder(
             }
         }
 
-        if (fastFailNonDnsUdp && !isDns) {
+        if (!isDns && (fastFailNonDnsUdp || (rejectUdp443 && dstPort == 443))) {
             val n = udpBlockLogCount.incrementAndGet()
-            if (n <= 5) log("UDP non-DNS diblokir (fast-fail ICMP): ${ipString(dstIp)}:$dstPort — app dipaksa fallback TCP")
+            if (n <= 5) {
+                if (dstPort == 443 && !fastFailNonDnsUdp) {
+                    log("UDP 443 (QUIC) ditolak (fast-fail ICMP): ${ipString(dstIp)}:443 — pengaturan Reject UDP 443 aktif, app fallback TCP")
+                } else {
+                    log("UDP non-DNS diblokir (fast-fail ICMP): ${ipString(dstIp)}:$dstPort — app dipaksa fallback TCP")
+                }
+            }
             emit(buildIcmpPortUnreachable(packet, ihl, end))
             return
         }

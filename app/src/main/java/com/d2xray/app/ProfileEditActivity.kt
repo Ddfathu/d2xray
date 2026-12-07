@@ -133,11 +133,7 @@ class ProfileEditActivity : Activity() {
         val alpn = form.field("ALPN (kosong = http/1.1)", p.alpn)
 
         form.section("Mux")
-        val mux = form.check("Mux (VLESS/VMess — satu koneksi bersama untuk semua flow)", p.mux)
-        if (p.protocol == "trojan") {
-            mux.isChecked = false
-            mux.isEnabled = false
-        }
+        val mux = form.check("Mux (VLESS/VMess/Trojan — satu koneksi bersama untuk semua flow)", p.mux)
 
         form.saveButton("SIMPAN") {
             val portNum = port.text.toString().trim().toIntOrNull()
@@ -192,7 +188,7 @@ class ProfileEditActivity : Activity() {
             p.security = if (net == "dnstt") "none" else if (tls.isChecked) "tls" else "none"
             p.sni = sni.text.toString().trim()
             p.alpn = alpn.text.toString().trim()
-            p.mux = mux.isChecked && p.protocol != "trojan"
+            p.mux = mux.isChecked
             saveAndFinish("Profil tersimpan: ${p.displayName()}")
         }
         setContentView(form.rootView())
@@ -263,12 +259,11 @@ class ProfileEditActivity : Activity() {
         }.start()
 
         form.section("Mux")
-        val mux = form.check("Mux (VLESS/VMess — satu koneksi bersama untuk semua flow)", p.mux)
+        val mux = form.check("Mux (VLESS/VMess/Trojan — satu koneksi bersama untuk semua flow)", p.mux)
         fun refreshMuxEnabled() {
-            val proto = LB_PROTOCOLS.getOrElse(protocol.selectedItemPosition) { "vless" }
-            val ok = proto != "trojan"
-            mux.isEnabled = ok
-            if (!ok) mux.isChecked = false
+            // Mux is supported for every LB protocol, Trojan included
+            // (Trojan mux rides a v1.mux.cool request target).
+            mux.isEnabled = true
         }
         protocol.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
@@ -316,7 +311,7 @@ class ProfileEditActivity : Activity() {
             p.path = path.text.toString().trim().ifEmpty { "/" }
             p.network = "ws"
             p.security = "tls"
-            p.mux = mux.isChecked && proto != "trojan"
+            p.mux = mux.isChecked
             saveAndFinish("Pengaturan Utama tersimpan: ${p.displayName()} (proto=$proto, dial=${p.dialOverride.ifEmpty { "-" }})")
         }
         setContentView(form.rootView())

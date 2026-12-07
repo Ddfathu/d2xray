@@ -5,6 +5,8 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
@@ -56,24 +58,50 @@ class WsTransport(
     private var closedByPeer = false
 
     fun connect() {
-        val plain = Socket()
-        // TCP_NODELAY: without it, Nagle holds every small WebSocket frame
-        // (the proxy header, TLS records) up to ~200 ms waiting to batch —
-        // handshakes turned into multi-second crawls. Xray sets this too.
-        plain.tcpNoDelay = true
-        // Loop-safety hook for the VPN service: protect() must run BEFORE
-        // connect() so the proxy's own traffic never enters its own TUN.
-        // A protect() refusal is NOT fatal here: the VPN Builder already
-        // excludes this app itself (addDisallowedApplication), so our own
-        // sockets can never enter the TUN anyway — some ROMs (HyperOS)
-        // refuse protect() for exactly that reason. Log once and continue.
-        val protector = socketProtector
-        if (protector != null && !protector(plain)) {
-            if (protectFailureLogged.compareAndSet(false, true)) {
-                try { onProtectFailure?.invoke() } catch (t: Throwable) { /* ignore */ }
+        // Resolve ALL addresses and try IPv4 FIRST (Happy-Eyeballs-lite).
+        // On the user's carrier the bug front (e.g. api.quipper.com) also
+        // resolves to IPv6 (Cloudflare 2606:4700:: / NAT64 64:ff9b::) and
+        // those paths are stone dead: the old single-shot
+        // InetSocketAddress(host, port) let the resolver pick one, and
+        // whenever it picked IPv6 the dial burned the FULL 10 s timeout
+        // before failing — per flow, since non-mux opens a WS per flow.
+        // IPv4-first with a shorter per-address cap turns a dead family
+        // into a fast fall-through to the working one.
+        val resolved = InetAddress.getAllByName(host).toList()
+        val ordered = resolved.sortedBy { if (it is Inet4Address) 0 else 1 }
+        val perAddressTimeout = if (ordered.size > 1) 5_000 else connectTimeoutMs
+        var connected: Socket? = null
+        var lastError: Exception? = null
+        for (addr in ordered) {
+            val candidate = Socket()
+            // TCP_NODELAY: without it, Nagle holds every small WebSocket
+            // frame (the proxy header, TLS records) up to ~200 ms waiting
+            // to batch — handshakes turned into multi-second crawls.
+            // Xray sets this too.
+            candidate.tcpNoDelay = true
+            // Loop-safety hook for the VPN service: protect() must run
+            // BEFORE connect() so the proxy's own traffic never enters
+            // its own TUN. A protect() refusal is NOT fatal here: the
+            // VPN Builder already excludes this app itself
+            // (addDisallowedApplication), so our own sockets can never
+            // enter the TUN anyway — some ROMs (HyperOS) refuse
+            // protect() for exactly that reason. Log once and continue.
+            val protector = socketProtector
+            if (protector != null && !protector(candidate)) {
+                if (protectFailureLogged.compareAndSet(false, true)) {
+                    try { onProtectFailure?.invoke() } catch (t: Throwable) { /* ignore */ }
+                }
+            }
+            try {
+                candidate.connect(InetSocketAddress(addr, port), perAddressTimeout)
+                connected = candidate
+                break
+            } catch (e: Exception) {
+                lastError = e
+                try { candidate.close() } catch (t: Throwable) { /* ignore */ }
             }
         }
-        plain.connect(InetSocketAddress(host, port), connectTimeoutMs)
+        val plain = connected ?: throw lastError ?: IOException("cannot resolve $host")
         val sock: Socket = if (useTls) wrapTls(plain) else plain
         // The WS upgrade read is part of SETUP: bound it by the connect
         // timeout, not by the data-phase read timeout. With the old code

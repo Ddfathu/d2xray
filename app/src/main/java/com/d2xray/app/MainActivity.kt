@@ -4,11 +4,13 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -49,6 +51,9 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var logScroll: ScrollView
 
+    /** LOG tab filter: false = all lines, true = Load Balance lines only. */
+    private var logFilterLb: Boolean = false
+
     private val pages = mutableMapOf<Int, View>()
     private val tabIndicators = mutableMapOf<Int, View>()
     private val tabLabels = mutableMapOf<Int, TextView>()
@@ -72,6 +77,16 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Android 13+: without the runtime POST_NOTIFICATIONS grant the
+        // VPN foreground notification is silently hidden. Ask once per
+        // launch until granted (the system only shows the dialog while
+        // the permission is still askable).
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -164,6 +179,7 @@ class MainActivity : Activity() {
                 if (!D2VpnService.isActive) {
                     Toast.makeText(this@MainActivity, "Konek dulu baru tes ping", Toast.LENGTH_SHORT).show()
                 } else {
+                    D2VpnService.pingUrl = D2Settings.pingUrl(this@MainActivity)
                     D2VpnService.requestPing()
                     refreshStatus()
                 }
@@ -314,6 +330,17 @@ class MainActivity : Activity() {
                 setOnClickListener { openEditor(position) }
             })
             rowLayout.addView(ImageButton(this@MainActivity).apply {
+                assetBitmap("ic_copy.png", 20)?.let { setImageBitmap(it) }
+                contentDescription = "Duplikat ${p.displayName()}"
+                isFocusable = false
+                isFocusableInTouchMode = false
+                setBackgroundColor(Color.TRANSPARENT)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(9), dp(9), dp(9), dp(9))
+                layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+                setOnClickListener { duplicateProfile(position) }
+            })
+            rowLayout.addView(ImageButton(this@MainActivity).apply {
                 assetBitmap("ic_delete.png", 20)?.let { setImageBitmap(it) }
                 contentDescription = "Hapus ${p.displayName()}"
                 isFocusable = false
@@ -340,6 +367,40 @@ class MainActivity : Activity() {
             setTextColor(COLOR_TEXT)
             setTypeface(typeface, Typeface.BOLD)
         })
+
+        // Filter row: SEMUA shows the whole log; LB shows only the Load
+        // Balance dialer's lines, so the LB's picks/failovers/session
+        // rebuilds can be watched on their own.
+        val filterRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        lateinit var allBtn: Button
+        lateinit var lbBtn: Button
+        fun styleFilterButtons() {
+            allBtn.alpha = if (logFilterLb) 0.5f else 1f
+            lbBtn.alpha = if (logFilterLb) 1f else 0.5f
+        }
+        allBtn = Button(this).apply {
+            text = "SEMUA"
+            setOnClickListener {
+                logFilterLb = false
+                styleFilterButtons()
+                refreshLog()
+            }
+        }
+        filterRow.addView(allBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        lbBtn = Button(this).apply {
+            text = "LB"
+            setOnClickListener {
+                logFilterLb = true
+                styleFilterButtons()
+                refreshLog()
+            }
+        }
+        filterRow.addView(lbBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        styleFilterButtons()
+        root.addView(filterRow)
 
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -544,15 +605,32 @@ class MainActivity : Activity() {
 
     private fun refreshLog() {
         if (!::logView.isInitialized) return
-        val lines = D2Log.lines()
+        val allLines = D2Log.lines()
+        val lines = if (logFilterLb) {
+            allLines.filter {
+                it.contains("LB:") || it.contains("LB dial") ||
+                    it.contains("sesi mux") || it.contains("LoadBalance")
+            }
+        } else {
+            allLines
+        }
         val error = D2VpnService.lastError
         val sb = StringBuilder()
         sb.append("Status: ").append(D2VpnService.statusText).append("\n")
         if (error != null && !D2VpnService.isActive) {
             sb.append("Error terakhir: ").append(error).append("\n")
         }
+        if (logFilterLb) {
+            sb.append("(filter: Load Balance saja)\n")
+        }
         sb.append("\n")
-        sb.append(if (lines.isEmpty()) "(log kosong)" else lines.joinToString("\n"))
+        sb.append(
+            if (lines.isEmpty()) {
+                if (logFilterLb) "(tidak ada baris LB)" else "(log kosong)"
+            } else {
+                lines.joinToString("\n")
+            }
+        )
         logView.text = sb.toString()
         logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
     }
@@ -625,6 +703,17 @@ class MainActivity : Activity() {
         refreshTraffic()
         if (::pingView.isInitialized) {
             pingView.text = D2VpnService.pingResult ?: ""
+            // DarkTunnel-style colour code: green = fast, yellow =
+            // medium, red = slow or timeout, grey = no result yet.
+            val pms = D2VpnService.lastPingMs
+            pingView.setTextColor(
+                when {
+                    pms == -1L || pms > 200L -> Color.rgb(244, 67, 54)
+                    pms in 0L..150L -> Color.rgb(76, 175, 80)
+                    pms in 151L..200L -> Color.rgb(255, 193, 7)
+                    else -> Color.rgb(160, 160, 160)
+                }
+            )
         }
     }
 
@@ -812,6 +901,17 @@ class MainActivity : Activity() {
         D2VpnService.saveSelectedIndex(this, position)
         refreshList()
         refreshStatus()
+    }
+
+    private fun duplicateProfile(index: Int) {
+        if (index !in profiles.indices) return
+        val orig = profiles[index]
+        val copy = orig.copy(name = orig.displayName() + " (kopi)")
+        profiles.add(index + 1, copy)
+        D2VpnService.saveProfiles(this, profiles)
+        D2Log.add("Profil diduplikat: ${copy.displayName()}")
+        refreshList()
+        Toast.makeText(this, "Profil diduplikat", Toast.LENGTH_SHORT).show()
     }
 
     private fun deleteAt(index: Int) {
