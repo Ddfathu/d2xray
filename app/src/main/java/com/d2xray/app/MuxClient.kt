@@ -1,6 +1,7 @@
 package com.d2xray.app
 
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
@@ -75,7 +76,21 @@ class MuxClient private constructor(
 
     private var stream: DuplexStream? = null
     @Volatile private var closed = false
+
+    /**
+     * Set when the reader thread dies WITHOUT the user closing the client
+     * (server EOF / socket error). v0.4.25: before this flag existed, a
+     * server-killed session stayed "current" in ProfileDialer — new
+     * streams were written into the dead socket and their receive() then
+     * blocked forever, wedging the whole tunnel until a manual reconnect
+     * (proven in the VPS sustained-load test: one EOF at 17.6 s, then
+     * every stream hung for the remaining 160 s).
+     */
+    @Volatile private var dead = false
     private var readerThread: Thread? = null
+
+    /** True while this session can still carry new streams. */
+    fun isAlive(): Boolean = !closed && !dead && stream != null
 
     private val sessions = ConcurrentHashMap<Int, Session>()
     private val nextSessionId = AtomicInteger(1)
@@ -99,6 +114,7 @@ class MuxClient private constructor(
     /** Opens a TCP stream to [targetHost]:[targetPort] over the mux connection. */
     fun openStream(targetHost: String, targetPort: Int): MuxStream {
         ensureConnected()
+        if (dead) throw IOException("Mux session dead (server closed the connection)")
         val id = allocateSessionId()
         val session = Session(id, udp = false)
         sessions[id] = session
@@ -109,6 +125,7 @@ class MuxClient private constructor(
     /** Opens a UDP session; the wire New frame is sent lazily on the first sendTo(). */
     fun openUdpSession(): MuxUdpSession {
         ensureConnected()
+        if (dead) throw IOException("Mux session dead (server closed the connection)")
         val id = allocateSessionId()
         val session = Session(id, udp = true)
         sessions[id] = session
@@ -241,6 +258,13 @@ class MuxClient private constructor(
                 log("Mux reader berhenti: ${t.javaClass.simpleName}: ${t.message}")
             }
         } finally {
+            if (!closed) {
+                // Server-side death: mark it and close the transport so
+                // pending/future sends fail fast instead of writing into
+                // a void socket while their receive() blocks forever.
+                dead = true
+                try { stream?.close() } catch (t: Throwable) { /* ignore */ }
+            }
             eofAllSessions()
         }
     }
@@ -337,6 +361,7 @@ class MuxClient private constructor(
     // ------------------------------------------------------------------
 
     private fun sendFrame(sid: Int, status: Int, option: Int, metaExtra: ByteArray, data: ByteArray?) {
+        if (dead) throw IOException("Mux session dead (server closed the connection)")
         val s = stream ?: throw IllegalStateException("MuxClient is not connected")
         val metaLen = 4 + metaExtra.size
         val out = ByteArrayOutputStream()
@@ -470,7 +495,8 @@ class MuxClient private constructor(
                 useTls = profile.security == "tls",
                 path = profile.path.ifBlank { "/" },
                 hostHeader = profile.host,
-                sni = profile.sni
+                sni = profile.sni,
+                connectTimeoutMs = WsTransport.FRONT_CONNECT_TIMEOUT_MS
             )
             transport.connect()
             // VLESS header with command 0x03 (Mux) and no target after it.

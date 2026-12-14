@@ -19,21 +19,42 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-/** In-memory log shared by the service and the UI (capped, newest last). */
+/** In-memory log shared by the service and the UI (capped, newest last).
+ *  v0.4.31: every line passes through [LogFilter] first — repeated
+ *  failure lines (Dial GAGAL / DNS gagal / TRACE …) collapse into a
+ *  periodic count instead of flooding the log while a front is dead. */
 object D2Log {
     private val buffer = mutableListOf<String>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val filter = LogFilter()
+
+    private fun appendLocked(line: String) {
+        buffer.add("${timeFmt.format(Date())}  $line")
+        while (buffer.size > 1500) buffer.removeAt(0)
+    }
 
     fun add(line: String) {
-        synchronized(buffer) {
-            buffer.add("${timeFmt.format(Date())}  $line")
-            while (buffer.size > 1500) buffer.removeAt(0)
-        }
+        val out = filter.offer(line)
+        if (out.isEmpty()) return
+        synchronized(buffer) { for (l in out) appendLocked(l) }
+    }
+
+    /** Tell the log filter whether the session has connected yet —
+     *  while it has not, connect-path failures summarise as one
+     *  "Masih menghubungkan: …" line per window instead of per-key
+     *  repeat counts. Called by the self-test loop. */
+    fun setConnected(value: Boolean) {
+        val out = filter.setConnected(value)
+        if (out.isEmpty()) return
+        synchronized(buffer) { for (l in out) appendLocked(l) }
     }
 
     fun lines(): List<String> = synchronized(buffer) { buffer.toList() }
 
-    fun clear() = synchronized(buffer) { buffer.clear() }
+    fun clear() {
+        filter.reset()
+        synchronized(buffer) { buffer.clear() }
+    }
 }
 
 class D2VpnService : VpnService() {
@@ -55,6 +76,13 @@ class D2VpnService : VpnService() {
         /** Consecutive failed self-tests before the connection is declared dead. */
         private const val DEAD_TEST_STREAK = 5
         private const val PING_STREAK_LIMIT = 2
+
+        /** Cold start (never healthy yet): escalate and retest much faster —
+         *  with the steady-state values a dead first attempt ate minutes
+         *  before the first rebuild (5 cycles x test time + 20 s waits,
+         *  then a growing supervisor backoff on top). */
+        private const val COLD_DEAD_STREAK = 2
+        private const val COLD_TEST_INTERVAL_MS = 3_000L
 
         @Volatile
         var isRunning: Boolean = false
@@ -224,18 +252,148 @@ class D2VpnService : VpnService() {
             }
         }
 
+        // Built-in preset: the user's own fork DNSTT server (v0.4.32;
+        // domain/resolver corrected in v0.4.37). The server now has a
+        // real NS delegation (slow.dfathu.com -> ns1.dfathu.com ->
+        // 52.63.177.154, created 2026-12-10), so queries go to the
+        // OPERATOR resolver (token expanded at connect time) and
+        // recurse to the server — direct UDP 53 to the server IP is
+        // carrier-blocked, which is why the v0.4.32 direct-IP preset
+        // never connected from the phone. Seeded ONCE via a marker
+        // pref: it appears on fresh installs and on install-over
+        // alike, is never duplicated, and if the user deletes it the
+        // marker keeps it from coming back.
+        private const val KEY_PRESET_SEEDED = "preset_dnstt_seeded_v1"
+        private const val KEY_PRESET_MIGRATED_V2 = "preset_dnstt_migrated_v2"
+        private const val PRESET_UUID = "6c4e4c39-5c9b-4ac9-8a19-02c71feffa40"
+        private const val PRESET_OLD_DOMAIN = "slow.dfathu1.web.id"
+        private const val PRESET_OLD_RESOLVER = "52.63.177.154:53"
+        private const val PRESET_DOMAIN = "slow.dfathu.com"
+
+        private const val KEY_PRESET_SSHCF_SEEDED = "preset_sshcf_seeded_v1"
+        fun presetSshCfProfile(): Profile = Profile(
+            name = "SSH Cloudflare (Altare)",
+            protocol = "sshcf",
+            address = "ssh-tcp.dfathu.com",
+            port = 443,
+            credential = "dd",
+            sshUser = "dd",
+            network = "tcp",
+            security = "tls",
+            sni = "ssh-tcp.dfathu.com"
+        )
+
+        private const val KEY_PRESET_SSHSTUNNEL_SEEDED = "preset_sshstunnel_seeded_v1"
+        fun presetSshStunnelProfile(): Profile = Profile(
+            name = "SSH Stunnel Altare",
+            protocol = "sshstunnel",
+            address = "sg-sgp06.altare.global",
+            port = 25529,
+            credential = "dd",
+            sshUser = "dd",
+            network = "tcp",
+            security = "tls",
+            sni = "sg-sgp06.altare.global"
+        )
+
+        fun presetDnsttProfile(): Profile = Profile(
+            name = "DNSTT Server Sendiri",
+            protocol = "vless",
+            address = PRESET_DOMAIN,
+            port = 53,
+            credential = PRESET_UUID,
+            network = "dnstt",
+            security = "none",
+            dnsttDomain = PRESET_DOMAIN,
+            dnsttResolvers = DnsDetect.OPERATOR_TOKEN,
+            dnsttTransport = "udp",
+            dnsttQtype = "TXT",
+            dnsttPubKey = ""
+        )
+
+        /**
+         * v0.4.37 preset migration (pure, harness-tested): rewrite
+         * the already-seeded preset's stale fields to the delegated
+         * domain + operator resolver. Only fields still holding the
+         * exact v0.4.32 seed values are touched — user edits (qtype,
+         * a resolver they picked themselves, ...) survive. A deleted
+         * preset stays deleted: no profile with the preset UUID =
+         * nothing to migrate, nothing resurrected. Returns true when
+         * anything changed (caller persists).
+         */
+        fun migratePresetV2(list: List<Profile>): Boolean {
+            val p = list.firstOrNull { it.credential.equals(PRESET_UUID, ignoreCase = true) }
+                ?: return false
+            var changed = false
+            if (p.address.equals(PRESET_OLD_DOMAIN, ignoreCase = true)) {
+                p.address = PRESET_DOMAIN; changed = true
+            }
+            if (p.dnsttDomain.equals(PRESET_OLD_DOMAIN, ignoreCase = true)) {
+                p.dnsttDomain = PRESET_DOMAIN; changed = true
+            }
+            if (p.dnsttResolvers.trim().equals(PRESET_OLD_RESOLVER, ignoreCase = true)) {
+                p.dnsttResolvers = DnsDetect.OPERATOR_TOKEN; changed = true
+            }
+            return changed
+        }
+
         /** Profiles are stored as a JSON array of Profile.toJson() in SharedPreferences. */
         fun loadProfiles(context: Context): MutableList<Profile> {
-            val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_PROFILES, null) ?: return mutableListOf()
-            return try {
-                val arr = JSONArray(raw)
-                val list = mutableListOf<Profile>()
-                for (i in 0 until arr.length()) list.add(Profile.fromJson(arr.getJSONObject(i)))
-                list
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_PROFILES, null)
+            val list = try {
+                if (raw == null) {
+                    mutableListOf()
+                } else {
+                    val arr = JSONArray(raw)
+                    val parsed = mutableListOf<Profile>()
+                    for (i in 0 until arr.length()) parsed.add(Profile.fromJson(arr.getJSONObject(i)))
+                    parsed
+                }
             } catch (t: Throwable) {
                 mutableListOf()
             }
+            // Seed-once migration for the built-in DNSTT preset.
+            try {
+                val alreadyHave = list.any { it.credential.equals(PRESET_UUID, ignoreCase = true) }
+                if (alreadyHave) {
+                    if (!prefs.getBoolean(KEY_PRESET_SEEDED, false)) {
+                        prefs.edit().putBoolean(KEY_PRESET_SEEDED, true).apply()
+                    }
+                } else if (!prefs.getBoolean(KEY_PRESET_SEEDED, false)) {
+                    list.add(presetDnsttProfile())
+                    prefs.edit()
+                        .putBoolean(KEY_PRESET_SEEDED, true)
+                        .putBoolean(KEY_PRESET_MIGRATED_V2, true)
+                        .apply()
+                    saveProfiles(context, list)
+                }
+                // v0.4.37: one-shot correction of the seeded preset
+                // (delegated domain + operator resolver). Runs even
+                // when the preset was deleted (no-op then), so the
+                // marker settles and it never resurrects.
+                if (!prefs.getBoolean(KEY_PRESET_MIGRATED_V2, false)) {
+                    if (migratePresetV2(list)) saveProfiles(context, list)
+                    prefs.edit().putBoolean(KEY_PRESET_MIGRATED_V2, true).apply()
+                }
+                if (!prefs.getBoolean(KEY_PRESET_SSHCF_SEEDED, false)) {
+                    if (list.none { it.protocol == "sshcf" }) {
+                        list.add(presetSshCfProfile())
+                        saveProfiles(context, list)
+                    }
+                    prefs.edit().putBoolean(KEY_PRESET_SSHCF_SEEDED, true).apply()
+                }
+                if (!prefs.getBoolean(KEY_PRESET_SSHSTUNNEL_SEEDED, false)) {
+                    if (list.none { it.protocol == "sshstunnel" }) {
+                        list.add(presetSshStunnelProfile())
+                        saveProfiles(context, list)
+                    }
+                    prefs.edit().putBoolean(KEY_PRESET_SSHSTUNNEL_SEEDED, true).apply()
+                }
+            } catch (t: Throwable) {
+                // Seeding must never break profile loading.
+            }
+            return list
         }
 
         fun saveProfiles(context: Context, profiles: List<Profile>) {
@@ -266,6 +424,13 @@ class D2VpnService : VpnService() {
      *  the supervisor resets its backoff once a connection proved healthy. */
     @Volatile
     private var healthyOnce = false
+
+    /** Set when an attempt failed in a way retrying cannot fix
+     *  (VPN permission/establish refused, no profile): the supervisor
+     *  must stop instead of retrying every 5 s forever (v0.4.38
+     *  connect-failure audit — "gk konek kadang error"). */
+    @Volatile
+    private var fatalError = false
     private var worker: Thread? = null
 
     // Foreground-notification traffic updater state (last samples for
@@ -292,6 +457,9 @@ class D2VpnService : VpnService() {
         WsTransport.onProtectFailure = {
             D2Log.add("protect() ditolak sistem — lanjut tanpa protect (app sudah di-exclude dari TUN)")
         }
+        WsTransport.onResolved = { host, addr ->
+            D2Log.add("DNS $host -> ${addr.hostAddress}")
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -302,8 +470,18 @@ class D2VpnService : VpnService() {
         }
         if (worker?.isAlive == true) return START_STICKY
         stopRequested = false
+        fatalError = false
         isActive = true
         statusText = "Menghubungkan…"
+        // Foreground NOW, on the main thread: startForegroundService
+        // gives ~5 s before the system kills the app with
+        // ForegroundServiceDidNotStartInTime, and the worker's first
+        // steps (profile load, LB list fetch) must not race that.
+        try {
+            startForegroundNotification(statusText)
+        } catch (t: Throwable) {
+            D2Log.add("startForeground gagal: ${t.javaClass.simpleName}: ${t.message}")
+        }
         worker = Thread({ runTunnel() }, "d2xray-vpn").apply {
             isDaemon = true
             start()
@@ -318,38 +496,86 @@ class D2VpnService : VpnService() {
      *  runs the next attempt — no manual CONNECT press needed. */
     private fun runTunnel() {
         var attempt = 0
+        var everHealthy = false
+        var retries = 0
+        // v0.4.41: ONE airplane recovery + direct-episode trigger for
+        // the whole supervisor lifetime, shared across reconnect
+        // attempts. Per-attempt instances reset the failure episode
+        // AND the toggle bounds on every rebuild, so a
+        // connect-die-reconnect loop never accumulated the direct
+        // delay and never toggled (user report 2026-12-11).
+        val airplaneRecovery = AirplaneRecovery(
+            shell = SuShell(),
+            log = { line -> D2Log.add(line) },
+            enabled = { D2Settings.airplaneRecovery(this@D2VpnService) },
+            networkBack = { DnsDetect.detect(this@D2VpnService).isNotEmpty() }
+        )
+        val airplaneDirectTrigger = AirplaneDirectTrigger()
         while (!stopRequested) {
             rebuildRequested = false
             healthyOnce = false
-            val died = runTunnelOnce()
+            D2Log.setConnected(false) // v0.4.31: a fresh attempt is "Menghubungkan…" again for the log filter
+            val died = runTunnelOnce(airplaneRecovery, airplaneDirectTrigger)
             if (stopRequested || !died) break
+            if (fatalError) {
+                D2Log.add("Auto Reconnect berhenti: error ini butuh tindakan pengguna, bukan coba lagi")
+                break
+            }
             if (!D2Settings.autoReconnect(this)) break
-            if (healthyOnce) attempt = 0
-            attempt++
-            val delayS = minOf(5L * (1L shl minOf(attempt - 1, 4)), 60L)
-            statusText = "Terputus — menyambung ulang…"
+            if (healthyOnce) {
+                everHealthy = true
+                attempt = 0
+            }
+            // The growing backoff is for connections that worked and
+            // died. Before the first success ever, retry flat and fast —
+            // climbing the ladder on a cold start just adds minutes.
+            val delayS = if (!everHealthy) {
+                5L
+            } else {
+                attempt++
+                minOf(5L * (1L shl minOf(attempt - 1, 4)), 60L)
+            }
+            retries++
+            statusText = if (everHealthy) "Terputus — menyambung ulang…" else "Menghubungkan…"
             startForegroundNotification(statusText)
-            D2Log.add("Auto Reconnect: menyambung ulang dalam $delayS dtk (percobaan ke-$attempt)")
+            D2Log.add("Auto Reconnect: menyambung ulang dalam $delayS dtk (percobaan ke-$retries)")
             var waitedMs = 0L
             while (!stopRequested && waitedMs < delayS * 1000) {
                 try { Thread.sleep(1_000) } catch (e: InterruptedException) { break }
                 waitedMs += 1_000
             }
         }
+        // Supervisor over (user disconnect / fatal / auto-reconnect
+        // off): a pending direct episode must not leak into the
+        // next manual CONNECT.
+        airplaneDirectTrigger.reset()
+        // isActive spans the whole supervisor lifetime (including
+        // auto-reconnect backoff): clearing it per attempt made the
+        // UI show CONNECT during backoff, and pressing it did nothing
+        // (worker alive) — user could not stop a reconnecting VPN.
+        isActive = false
+        if (stopRequested) statusText = "Berhenti"
         if (!stopRequested) stopSelf()
     }
 
     /** One connection attempt. Returns true when it ended abnormally
      *  (error or a rebuild request), false on a user-requested stop. */
-    private fun runTunnelOnce(): Boolean {
+    private fun runTunnelOnce(
+        airplaneRecovery: AirplaneRecovery,
+        airplaneDirectTrigger: AirplaneDirectTrigger
+    ): Boolean {
         var tunIn: FileInputStream? = null
         var tunOut: FileOutputStream? = null
+        var dialerRef: ProxyDialer? = null
         try {
             statusText = "Menghubungkan…"
             startForegroundNotification(statusText)
             val profiles = loadProfiles(this)
             val profile = profiles.getOrNull(loadSelectedIndex(this))
-                ?: throw IllegalStateException("No profile selected")
+            if (profile == null) {
+                fatalError = true
+                throw IllegalStateException("Tidak ada profil terpilih — impor/pilih profil dulu")
+            }
             lastError = null
             if (profile.isCloudflareLb()) {
                 D2Log.add("Menghubungkan: ${profile.displayName()} (cflb/${profile.lbProtocol}, list ${profile.listUrl}${if (profile.mux) ", mux" else ""}${if (!profile.lbEnabled) ", LB MATI — server manual: ${profile.lbManualHost.ifBlank { "(server pertama)" }}" else ""})")
@@ -360,6 +586,23 @@ class D2VpnService : VpnService() {
             // Cloudflare LB: fetch the server list first (this thread is the
             // VPN worker thread); a failed fetch falls back to the cache and
             // only aborts the connect when there is no cache either.
+            // v0.4.41: log the effective airplane settings every
+            // attempt, read from prefs — if the user's mode choice
+            // never got saved, the log says so plainly instead of
+            // the feature silently doing nothing.
+            if (profile.network == "dnstt") {
+                val mode = D2Settings.airplaneTriggerMode(this@D2VpnService)
+                D2Log.add(
+                    "Mode pesawat otomatis: " +
+                        (if (D2Settings.airplaneRecovery(this@D2VpnService)) "AKTIF" else "NONAKTIF") +
+                        ", pemicu ${mode.label}" +
+                        (if (mode == AirplaneTriggerMode.DIRECT) {
+                            ", ambang ${D2Settings.airplaneDirectDelaySec(this@D2VpnService)}dtk"
+                        } else {
+                            ""
+                        })
+                )
+            }
             val dialer: ProxyDialer = if (profile.isCloudflareLb()) {
                 val url = profile.listUrl.ifBlank { ServerList.DEFAULT_LIST_URL }
                 D2Log.add("Mengambil daftar server LB: $url")
@@ -398,6 +641,10 @@ class D2VpnService : VpnService() {
                 }
                 LoadBalanceDialer(
                     profile, result.servers,
+                    // v0.4.31: inner dialers get the log too, so their
+                    // bug-front failover lines ("Pintu depan … pindah",
+                    // "Pintu yang jalan: …") reach the user-visible log.
+                    innerFactory = { p -> ProfileDialer(p, log = { line -> D2Log.add(line) }, operatorResolvers = { DnsDetect.detect(this@D2VpnService).map { it.endpoint } }, airplaneRecovery = airplaneRecovery, airplaneTriggerMode = { D2Settings.airplaneTriggerMode(this@D2VpnService) }, airplaneDirectDelaySec = { D2Settings.airplaneDirectDelaySec(this@D2VpnService) }, airplaneDirectTrigger = airplaneDirectTrigger, nativeLibDir = applicationInfo.nativeLibraryDir) },
                     log = { line -> D2Log.add(line) },
                     initialDead = initialDead,
                     onDeadHost = { host, ts ->
@@ -408,9 +655,16 @@ class D2VpnService : VpnService() {
                     }
                 )
             } else {
-                ProfileDialer(profile, log = { line -> D2Log.add(line) })
+                ProfileDialer(profile, log = { line -> D2Log.add(line) }, operatorResolvers = { DnsDetect.detect(this@D2VpnService).map { it.endpoint } }, airplaneRecovery = airplaneRecovery, airplaneTriggerMode = { D2Settings.airplaneTriggerMode(this@D2VpnService) }, airplaneDirectDelaySec = { D2Settings.airplaneDirectDelaySec(this@D2VpnService) }, airplaneDirectTrigger = airplaneDirectTrigger, nativeLibDir = applicationInfo.nativeLibraryDir)
             }
 
+            dialerRef = dialer
+            if (stopRequested) {
+                // User pressed PUTUSKAN while we were still preparing
+                // (e.g. LB list fetch): do not raise the TUN at all.
+                D2Log.add("Konek dibatalkan pengguna sebelum TUN naik")
+                return false
+            }
             val (dns1, dns2) = D2Settings.dnsServers(this)
             val pfd = Builder()
                 .setSession("d2xray")
@@ -429,7 +683,15 @@ class D2VpnService : VpnService() {
                 .setBlocking(true)
                 .addDisallowedApplication(packageName)
                 .establish()
-                ?: throw IllegalStateException("VpnService establish() returned null")
+            if (pfd == null) {
+                // Permission revoked / another VPN holds the slot:
+                // retrying cannot fix this, it needs the user.
+                fatalError = true
+                throw IllegalStateException(
+                    "Sistem menolak membuat VPN (izin dicabut atau VPN lain masih aktif) — " +
+                        "putuskan VPN lain / izinkan lagi, lalu CONNECT"
+                )
+            }
             tunInterface = pfd
             tunIn = FileInputStream(pfd.fileDescriptor)
             tunOut = FileOutputStream(pfd.fileDescriptor)
@@ -443,7 +705,7 @@ class D2VpnService : VpnService() {
                 // YouTube stalls on UDP/443 instead of falling back. Either
                 // way, non-DNS UDP gets an instant ICMP unreachable so apps
                 // fall back to the proven TCP path.
-                fastFailNonDnsUdp = profile.isCloudflareLb() || profile.network == "dnstt",
+                fastFailNonDnsUdp = profile.isCloudflareLb() || profile.network == "dnstt" || profile.protocol == "sshcf" || profile.protocol == "sshstunnel",
                 rejectUdp443 = D2Settings.rejectUdp443(this@D2VpnService),
                 tunMtu = D2Settings.tunMtu(this@D2VpnService),
                 emitPacket = { packet ->
@@ -520,17 +782,29 @@ class D2VpnService : VpnService() {
             wakeLock = null
             try { forwarder?.stop() } catch (t: Throwable) { /* ignore */ }
             forwarder = null
+            // If the attempt died before the forwarder existed, its
+            // stop() never closed the dialer — a DNSTT watchdog/session
+            // would leak (and could even fire airplane recovery after
+            // the user disconnected). Close unconditionally; dialer
+            // close is idempotent by design.
+            try { dialerRef?.close() } catch (t: Throwable) { /* ignore */ }
+            dialerRef = null
             try { tunIn?.close() } catch (t: Throwable) { /* ignore */ }
             try { tunOut?.close() } catch (t: Throwable) { /* ignore */ }
             try { tunInterface?.close() } catch (t: Throwable) { /* ignore */ }
             tunInterface = null
             activeDialer = null
             isRunning = false
-            isActive = false
+            // isActive is cleared by the supervisor when it exits, not
+            // per attempt (see runTunnel). Status likewise stays in
+            // "reconnecting" form while a retry is coming, instead of
+            // flashing "Gagal: …" between attempts.
             statusText = when {
                 stopRequested -> "Berhenti"
-                rebuildRequested -> "Terputus"
-                lastError != null -> "Gagal: $lastError"
+                fatalError && lastError != null -> "Gagal: $lastError"
+                rebuildRequested || lastError != null ->
+                    if (D2Settings.autoReconnect(this)) "Terputus — menyambung ulang…"
+                    else "Gagal: ${lastError ?: "koneksi mati"}"
                 else -> "Berhenti"
             }
         }
@@ -548,9 +822,11 @@ class D2VpnService : VpnService() {
         var slowStreak = 0
         var failStreak = 0
         while (!stopRequested && isRunning) {
+          try {
             val tcpMs = tcpSelfTest(dialer)
             val tcpOk = tcpMs >= 0
             if (tcpOk) {
+                if (!healthyOnce) D2Log.setConnected(true) // v0.4.31: log filter leaves "Masih menghubungkan" mode
                 healthyOnce = true
                 failStreak = 0
                 // A session that merely SLOWS DOWN never trips the mux
@@ -575,7 +851,11 @@ class D2VpnService : VpnService() {
                 // Escalation: a long unbroken run of failures means the
                 // whole connection is dead, not just one session — close
                 // the TUN so the supervisor rebuilds it (Auto Reconnect).
-                if (failStreak >= DEAD_TEST_STREAK && !rebuildRequested &&
+                // Before the first success ever, escalate after
+                // COLD_DEAD_STREAK instead: a dead first host must not
+                // hold the user for minutes.
+                val deadStreakNeeded = if (healthyOnce) DEAD_TEST_STREAK else COLD_DEAD_STREAK
+                if (failStreak >= deadStreakNeeded && !rebuildRequested &&
                     D2Settings.autoReconnect(this@D2VpnService)
                 ) {
                     D2Log.add("Tes koneksi gagal $failStreak kali berturut-turut — koneksi dianggap mati, dibangun ulang (Auto Reconnect)")
@@ -585,18 +865,38 @@ class D2VpnService : VpnService() {
             }
             val dnsOk = dnsSelfTest(dialer)
             if (!stopRequested && isRunning) {
+                // Honest status (user rule): if data is not flowing, the
+                // status must NOT claim "Terhubung" in any form — before
+                // the first success it stays "Menghubungkan…", after a
+                // working connection dies it reads as reconnecting. The
+                // ping display follows the same rule: a failed test
+                // forces it to the timeout (red) state instead of leaving
+                // a stale green value from the last good measurement.
+                if (!tcpOk) {
+                    lastPingMs = -1L
+                    pingResult = "Ping: timeout"
+                    lastPingText = null
+                }
                 val newStatus = when {
                     tcpOk && dnsOk -> "Terhubung"
                     tcpOk -> "Terhubung, DNS gagal"
-                    else -> "Terhubung, tidak ada internet"
+                    healthyOnce -> "Terputus — menyambung ulang…"
+                    else -> "Menghubungkan…"
                 }
                 if (newStatus != statusText) {
                     statusText = newStatus
                     startForegroundNotification(newStatus)
                 }
             }
+          } catch (t: Throwable) {
+            // A dead self-test thread = status stuck on
+            // "Menghubungkan…" forever with no escalation. Never die.
+            if (t is InterruptedException) return
+            D2Log.add("Self-test error (lanjut): ${t.javaClass.simpleName}: ${t.message}")
+          }
+            val intervalMs = if (healthyOnce) SELF_TEST_INTERVAL_MS else COLD_TEST_INTERVAL_MS
             var waited = 0L
-            while (!stopRequested && isRunning && waited < SELF_TEST_INTERVAL_MS) {
+            while (!stopRequested && isRunning && waited < intervalMs) {
                 try {
                     Thread.sleep(1_000)
                 } catch (e: InterruptedException) {
@@ -641,6 +941,7 @@ class D2VpnService : VpnService() {
                 warm?.close()
                 return
             }
+          try {
             if (!D2Settings.autoPing(this@D2VpnService)) {
                 failStreak = 0
                 slowStreak = 0
@@ -696,6 +997,11 @@ class D2VpnService : VpnService() {
                     failStreak = 0
                 }
             }
+          } catch (t: Throwable) {
+            if (t is InterruptedException) return
+            D2Log.add("Auto Ping error (lanjut): ${t.javaClass.simpleName}: ${t.message}")
+            warm = null
+          }
         }
     }
 
@@ -860,6 +1166,7 @@ class D2VpnService : VpnService() {
     override fun onDestroy() {
         stopTunnel("service dihancurkan")
         WsTransport.socketProtector = null
+        WsTransport.onResolved = null
         super.onDestroy()
     }
 

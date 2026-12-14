@@ -99,7 +99,52 @@ class ProfileEditActivity : Activity() {
             val dnsttBox = form.group()
             form.sectionInto(dnsttBox, "DNSTT (SlowDNS)")
             dnsttDomain = form.fieldInto(dnsttBox, "Domain NS (kosong = alamat)", p.dnsttDomain.ifBlank { p.address })
+            // DNS picker (v0.4.33): detected operator/WiFi DNS + public
+            // presets write into the resolvers text field below; the text
+            // field stays the single source of truth (the last entry,
+            // "Custom", leaves it untouched for manual typing). Detection
+            // excludes VPN networks, so opening this editor while the
+            // tunnel is up still finds the underlying operator DNS.
+            var detectedDns = DnsDetect.detect(this)
+            var pickerOptions = detectedDns + DnsDetect.presets()
+            val pickerLabels = { pickerOptions.map { it.label } + CUSTOM_LABEL }
+            val resolverSpinner = form.spinnerInto(
+                dnsttBox, "Pilih DNS (operator terdeteksi / publik / custom)",
+                pickerLabels(),
+                DnsDetect.matchIndex(pickerOptions, p.dnsttResolvers)
+                    .let { if (it >= 0) it else pickerOptions.size }
+            )
+            if (detectedDns.isEmpty()) {
+                form.noteInto(dnsttBox, "Tidak ada DNS jaringan terdeteksi — pakai preset publik atau Custom.")
+            }
             dnsttResolvers = form.fieldInto(dnsttBox, "Resolvers / endpoint DNS (tempat query dikirim)", p.dnsttResolvers)
+            val resolversField = dnsttResolvers!!
+            resolverSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    // Custom (last entry) or an out-of-range index leaves
+                    // the text alone; a real entry rewrites only the FIRST
+                    // resolver, keeping any comma-separated rest intact.
+                    // Applying the already-matching entry is a no-op, so
+                    // the spinner's initial selection event is harmless.
+                    val entry = pickerOptions.getOrNull(position) ?: return
+                    val updated = DnsDetect.applyPick(resolversField.text.toString(), entry.endpoint)
+                    if (updated != resolversField.text.toString()) {
+                        resolversField.setText(updated)
+                    }
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+            form.buttonInto(dnsttBox, "SEGARKAN DETEKSI DNS") {
+                detectedDns = DnsDetect.detect(this)
+                pickerOptions = detectedDns + DnsDetect.presets()
+                resolverSpinner.adapter = ArrayAdapter(
+                    this, android.R.layout.simple_spinner_dropdown_item, pickerLabels()
+                )
+                val idx = DnsDetect.matchIndex(pickerOptions, resolversField.text.toString())
+                resolverSpinner.setSelection(if (idx >= 0) idx else pickerOptions.size)
+                toast("Deteksi DNS disegarkan: ${detectedDns.size} DNS terdeteksi")
+            }
             dnsttTransport = form.spinnerInto(
                 dnsttBox, "Transport DNS", DNSTT_TRANSPORTS,
                 DNSTT_TRANSPORTS.indexOf(p.dnsttTransport).coerceAtLeast(0)
@@ -471,6 +516,26 @@ class ProfileEditActivity : Activity() {
             return box
         }
 
+        fun noteInto(parent: LinearLayout, text: String) {
+            parent.addView(TextView(column.context).apply {
+                this.text = text
+                textSize = 12f
+                setPadding(0, 6, 0, 0)
+            })
+        }
+
+        fun buttonInto(parent: LinearLayout, label: String, onClick: () -> Unit) {
+            val button = Button(column.context).apply {
+                text = label
+                setOnClickListener { onClick() }
+            }
+            val params = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 12 }
+            parent.addView(button, params)
+        }
+
         fun saveButton(label: String, onClick: () -> Unit) {
             val button = Button(column.context).apply {
                 text = label
@@ -489,7 +554,8 @@ class ProfileEditActivity : Activity() {
         private val VMESS_SECURITIES = listOf("auto", "aes-128-gcm", "chacha20-poly1305")
         private val VLESS_NETWORKS = listOf("ws", "dnstt")
         private val DNSTT_TRANSPORTS = listOf("udp", "tcp", "tls", "http")
-        private val DNSTT_QTYPES = listOf("TXT", "SPF")
+        private val DNSTT_QTYPES = DnsttQTypes.NAMES
+        private const val CUSTOM_LABEL = "Custom (isi manual di bawah)"
         private val LB_PROTOCOLS = listOf("vless", "vmess", "trojan")
         private val LB_PROTOCOL_LABELS = listOf("VLESS", "VMess", "Trojan")
     }

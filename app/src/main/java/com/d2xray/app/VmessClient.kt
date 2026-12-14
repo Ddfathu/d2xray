@@ -440,12 +440,23 @@ class VmessClient(private val profile: Profile) {
         transport.send(first)
     }
 
+    /** Serializes seal+send: AEAD chunk nonces must reach the wire in
+     *  the exact order they were assigned. Mux mode calls send() from
+     *  many flow threads at once; without this lock two chunks could
+     *  swap order between nonce assignment and the (separately locked)
+     *  transport write, the server's AEAD open then fails and it kills
+     *  the whole session — the "VMess mux dies under real load" bug.
+     *  Plain WS carriers never noticed: they keep no per-chunk state. */
+    private val sendLock = Object()
+
     /** TCP/mux mode: send stream bytes (chunked). UDP mode: send one datagram per call. */
     fun send(data: ByteArray) {
         val transport = ws ?: throw IllegalStateException("VmessClient is not open")
         if (data.isEmpty()) return // an empty chunk would be the terminator
         val sealer = reqSealer ?: throw IllegalStateException("VmessClient is not open")
-        transport.send(if (udpMode) sealer.sealChunk(data) else sealer.sealData(data))
+        synchronized(sendLock) {
+            transport.send(if (udpMode) sealer.sealChunk(data) else sealer.sealData(data))
+        }
     }
 
     /**
@@ -559,7 +570,8 @@ class VmessClient(private val profile: Profile) {
             useTls = profile.security == "tls",
             path = profile.path.ifBlank { "/" },
             hostHeader = profile.host,
-            sni = profile.sni
+            sni = profile.sni,
+            connectTimeoutMs = WsTransport.FRONT_CONNECT_TIMEOUT_MS
         )
     }
 

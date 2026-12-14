@@ -149,7 +149,9 @@ object DnsCodec {
 
     data class RR(
         val name: List<String>, val type: Int, val rrClass: Int,
-        val ttl: Long, val rdata: ByteArray
+        val ttl: Long, val rdata: ByteArray,
+        /** Offset of this RR's RDATA inside the original wire message (0 when unknown). */
+        val rdataOffset: Int = 0
     ) {
         override fun equals(other: Any?): Boolean =
             other is RR && name == other.name && type == other.type &&
@@ -163,7 +165,9 @@ object DnsCodec {
         val flags: Int,
         val questions: List<Question>,
         val answers: List<RR>,
-        val additionals: List<RR>
+        val additionals: List<RR>,
+        /** The raw wire bytes this message was parsed from (for name decoding in RDATA). */
+        val wire: ByteArray = ByteArray(0)
     ) {
         val isResponse: Boolean get() = flags and 0x8000 != 0
         val rcode: Int get() = flags and 0x0f
@@ -234,7 +238,7 @@ object DnsCodec {
                 val rdlen = u16(off + 8)
                 off += 10
                 require(off + rdlen <= wire.size) { "RDATA runs past end of message" }
-                out.add(RR(name, type, cls, ttl, wire.copyOfRange(off, off + rdlen)))
+                out.add(RR(name, type, cls, ttl, wire.copyOfRange(off, off + rdlen), off))
                 off += rdlen
             }
             return out
@@ -242,7 +246,7 @@ object DnsCodec {
         val answers = readRRs(an)
         readRRs(ns) // authority: parsed and discarded (dnstt responses carry none)
         val additionals = readRRs(ar)
-        return Message(id, flags, questions, answers, additionals)
+        return Message(id, flags, questions, answers, additionals, wire)
     }
 
     // ------------------------------------------------------------------
@@ -321,6 +325,269 @@ object DnsCodec {
             off += 2 + len
         }
         return out
+    }
+}
+
+/**
+ * Registry of the 40 DNSTT QTypes the fork xray-custom server supports,
+ * with the downstream RDATA codec for each. Every format below was pinned
+ * by wire capture against the real fork core (2026-12-10, all 40 types,
+ * captures in qtype40/captures/, verifier qtype40/scripts/verify40.py —
+ * 100% of captured answer RRs decode to valid packed downstream):
+ *
+ *  - STRINGS_RAW: payload = concatenated TXT character-strings, raw bytes.
+ *  - RAW: payload = the whole RDATA.
+ *  - OFFSET_RAW: payload = RDATA after a fixed-size record header.
+ *  - RRSIG: 18-byte fixed header + signer name (root in practice), payload after it.
+ *  - NAME1 / NAME2: payload is base32, split per-name, carried in the
+ *    label(s) of one / two domain names inside RDATA (after [param] fixed
+ *    bytes: MX-style u16 preference, SRV's 3 u16s, PX's u16). The tunnel
+ *    domain labels trail each name and are stripped before decoding; each
+ *    name's chunk is base32-decoded separately and the bytes concatenated.
+ *  - STRINGS_B32: payload is base32 TEXT split across character-strings
+ *    (HINFO's two strings; URI's target strings after its 4-byte head).
+ *  - NAPTR: order/pref (4 B) + flags string, then the base32 text split
+ *    across the service + regexp strings; replacement name ignored.
+ *  - CAA: flags(1) + tag string; the value is the base32 text itself.
+ *
+ * [capacity] is the fork server's downstream capacity (max packed bytes
+ * per response) from its startup table — identical for domains
+ * t.example.com and slow.dfathu1.web.id. It is informational for the
+ * client (the server picks segment sizes); the client's own upstream
+ * MTU is unchanged (DnsCodec.clientMtu).
+ */
+object DnsttQTypes {
+
+    enum class Family { STRINGS_RAW, RAW, OFFSET_RAW, RRSIG, NAME1, NAME2, STRINGS_B32, NAPTR, CAA }
+
+    data class Info(
+        val name: String,
+        val type: Int,
+        val capacity: Int,
+        val family: Family,
+        /** Fixed RDATA bytes before the payload / first name / first string. */
+        val param: Int = 0
+    )
+
+    val ALL: List<Info> = listOf(
+        Info("NS", 2, 156, Family.NAME1),
+        Info("MD", 3, 156, Family.NAME1),
+        Info("MF", 4, 156, Family.NAME1),
+        Info("CNAME", 5, 156, Family.NAME1),
+        Info("SOA", 6, 156, Family.NAME1),
+        Info("MB", 7, 156, Family.NAME1),
+        Info("MG", 8, 156, Family.NAME1),
+        Info("MR", 9, 156, Family.NAME1),
+        Info("NULL", 10, 938, Family.RAW),
+        Info("WKS", 11, 933, Family.OFFSET_RAW, 5),
+        Info("PTR", 12, 156, Family.NAME1),
+        Info("HINFO", 13, 318, Family.STRINGS_B32, 0),
+        Info("MINFO", 14, 312, Family.NAME2),
+        Info("MX", 15, 156, Family.NAME1, 2),
+        Info("TXT", 16, 934, Family.STRINGS_RAW),
+        Info("RP", 17, 312, Family.NAME2),
+        Info("AFSDB", 18, 156, Family.NAME1, 2),
+        Info("RT", 21, 156, Family.NAME1, 2),
+        Info("PX", 26, 312, Family.NAME2, 2),
+        Info("SRV", 33, 156, Family.NAME1, 6),
+        Info("NAPTR", 35, 318, Family.NAPTR),
+        Info("KX", 36, 156, Family.NAME1, 2),
+        Info("CERT", 37, 933, Family.OFFSET_RAW, 5),
+        Info("DNAME", 39, 156, Family.NAME1),
+        Info("DS", 43, 934, Family.OFFSET_RAW, 4),
+        Info("SSHFP", 44, 936, Family.OFFSET_RAW, 2),
+        Info("IPSECKEY", 45, 935, Family.OFFSET_RAW, 3),
+        Info("RRSIG", 46, 919, Family.RRSIG),
+        Info("NSEC", 47, 156, Family.NAME1),
+        Info("DNSKEY", 48, 934, Family.OFFSET_RAW, 4),
+        Info("DHCID", 49, 938, Family.RAW),
+        Info("TLSA", 52, 935, Family.OFFSET_RAW, 3),
+        Info("SMIMEA", 53, 935, Family.OFFSET_RAW, 3),
+        Info("HIP", 55, 255, Family.OFFSET_RAW, 4),
+        Info("CDS", 59, 934, Family.OFFSET_RAW, 4),
+        Info("CDNSKEY", 60, 934, Family.OFFSET_RAW, 4),
+        Info("OPENPGPKEY", 61, 938, Family.RAW),
+        Info("SPF", 99, 934, Family.STRINGS_RAW),
+        Info("URI", 256, 159, Family.STRINGS_B32, 4),
+        Info("CAA", 257, 581, Family.CAA)
+    )
+
+    val NAMES: List<String> = ALL.map { it.name }
+    private val byName = ALL.associateBy { it.name }
+    private val byType = ALL.associateBy { it.type }
+
+    fun info(name: String?): Info? = name?.let { byName[it.uppercase()] }
+    fun info(type: Int): Info? = byType[type]
+    fun numericFor(name: String?): Int = info(name)?.type ?: DnsCodec.TYPE_TXT
+    fun nameFor(type: Int): String = info(type)?.name ?: "TXT"
+
+    /** Concatenates the character-strings starting at [start] in [rdata]; null on truncation. */
+    private fun concatStrings(rdata: ByteArray, start: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        var i = start
+        while (i < rdata.size) {
+            val n = rdata[i].toInt() and 0xff
+            if (i + 1 + n > rdata.size) return null
+            out.write(rdata, i + 1, n)
+            i += 1 + n
+        }
+        return out.toByteArray()
+    }
+
+    /** Decodes one name-encoded chunk: labels of the name at [wireOff], minus the tunnel domain. */
+    private fun decodeNameChunk(wire: ByteArray, wireOff: Int, domain: String): Pair<ByteArray, Int> {
+        val (labels, next) = DnsCodec.readName(wire, wireOff)
+        val dl = DnsCodec.domainLabels(domain)
+        val body = if (labels.size >= dl.size &&
+            labels.subList(labels.size - dl.size, labels.size)
+                .indices.all { labels[labels.size - dl.size + it].equals(dl[it], ignoreCase = true) }
+        ) {
+            labels.subList(0, labels.size - dl.size)
+        } else {
+            labels
+        }
+        return DnsCodec.base32Decode(body.joinToString("")) to next
+    }
+
+    /**
+     * Extracts the packed downstream payload from one answer RR of a
+     * DNSTT response. [wire] is the full response message (needed for
+     * possibly-compressed names inside RDATA). Returns null when the RR
+     * cannot be decoded (the caller skips it, KCP retransmits).
+     */
+    fun decodeDownstream(wire: ByteArray, rr: DnsCodec.RR, domain: String): ByteArray? {
+        val info = info(rr.type) ?: return null
+        val rdata = rr.rdata
+        return try {
+            when (info.family) {
+                Family.STRINGS_RAW -> DnsCodec.decodeRDataTXT(rdata)
+                Family.RAW -> rdata
+                Family.OFFSET_RAW ->
+                    if (rdata.size >= info.param) rdata.copyOfRange(info.param, rdata.size) else null
+                Family.RRSIG -> {
+                    // 18 fixed bytes, then the signer name; payload follows the name.
+                    if (rr.rdataOffset <= 0 || wire.isEmpty()) {
+                        if (rdata.size >= 19) rdata.copyOfRange(19, rdata.size) else null
+                    } else {
+                        val (_, next) = DnsCodec.readName(wire, rr.rdataOffset + 18)
+                        val start = next - rr.rdataOffset
+                        if (start in 0..rdata.size) rdata.copyOfRange(start, rdata.size) else null
+                    }
+                }
+                Family.NAME1 -> {
+                    if (rr.rdataOffset <= 0) null
+                    else decodeNameChunk(wire, rr.rdataOffset + info.param, domain).first
+                }
+                Family.NAME2 -> {
+                    if (rr.rdataOffset <= 0) null
+                    else {
+                        val (first, next) = decodeNameChunk(wire, rr.rdataOffset + info.param, domain)
+                        val (second, _) = decodeNameChunk(wire, next, domain)
+                        first + second
+                    }
+                }
+                Family.STRINGS_B32 -> {
+                    val text = concatStrings(rdata, info.param) ?: return null
+                    DnsCodec.base32Decode(String(text, Charsets.US_ASCII))
+                }
+                Family.NAPTR -> {
+                    var i = 4 // order + preference
+                    if (i >= rdata.size) return null
+                    i += 1 + (rdata[i].toInt() and 0xff) // flags string
+                    val text = ByteArrayOutputStream()
+                    repeat(2) {
+                        if (i < rdata.size) {
+                            val n = rdata[i].toInt() and 0xff
+                            if (i + 1 + n > rdata.size) return null
+                            text.write(rdata, i + 1, n)
+                            i += 1 + n
+                        }
+                    }
+                    DnsCodec.base32Decode(String(text.toByteArray(), Charsets.US_ASCII))
+                }
+                Family.CAA -> {
+                    if (rdata.size < 2) return null
+                    val start = 2 + (rdata[1].toInt() and 0xff)
+                    if (start > rdata.size) return null
+                    DnsCodec.base32Decode(String(rdata, start, rdata.size - start, Charsets.US_ASCII))
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Test-side mirror of the fork server's RDATA encoders (same formats
+     * as pinned by capture): builds RDATA carrying [payload] for [info]
+     * under tunnel [domain]. Used by the JVM harness fake server and by
+     * DnsResponseBuilder; NOT used on the client receive path.
+     */
+    fun encodeDownstream(info: Info, payload: ByteArray, domain: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        fun stringsRaw(bytes: ByteArray) {
+            var i = 0
+            if (bytes.isEmpty()) {
+                out.write(0)
+                return
+            }
+            while (i < bytes.size) {
+                val n = minOf(255, bytes.size - i)
+                out.write(n)
+                out.write(bytes, i, n)
+                i += n
+            }
+        }
+        fun stringsText(text: String) = stringsRaw(text.toByteArray(Charsets.US_ASCII))
+        fun nameChunk(chunk: ByteArray) {
+            val labels = DnsCodec.splitLabels(DnsCodec.base32Encode(chunk)) + DnsCodec.domainLabels(domain)
+            DnsCodec.writeName(out, labels)
+        }
+        when (info.family) {
+            Family.STRINGS_RAW -> stringsRaw(payload)
+            Family.RAW -> out.write(payload)
+            Family.OFFSET_RAW -> {
+                out.write(ByteArray(info.param))
+                out.write(payload)
+            }
+            Family.RRSIG -> {
+                out.write(ByteArray(18))
+                out.write(0) // signer name = root
+                out.write(payload)
+            }
+            Family.NAME1 -> {
+                out.write(ByteArray(info.param))
+                nameChunk(payload)
+            }
+            Family.NAME2 -> {
+                out.write(ByteArray(info.param))
+                val half = (payload.size + 1) / 2
+                nameChunk(payload.copyOfRange(0, half))
+                nameChunk(payload.copyOfRange(half, payload.size))
+            }
+            Family.STRINGS_B32 -> {
+                out.write(ByteArray(info.param))
+                stringsText(DnsCodec.base32Encode(payload))
+            }
+            Family.NAPTR -> {
+                out.write(byteArrayOf(0, 10, 0, 1)) // order + preference
+                out.write(1)
+                out.write('u'.code)
+                val text = DnsCodec.base32Encode(payload)
+                val half = (text.length + 1) / 2
+                stringsText(text.substring(0, half))
+                stringsText(text.substring(half))
+                out.write(0) // replacement = root
+            }
+            Family.CAA -> {
+                out.write(0)
+                val tag = "issue"
+                out.write(tag.length)
+                out.write(tag.toByteArray(Charsets.US_ASCII))
+                out.write(DnsCodec.base32Encode(payload).toByteArray(Charsets.US_ASCII))
+            }
+        }
+        return out.toByteArray()
     }
 }
 

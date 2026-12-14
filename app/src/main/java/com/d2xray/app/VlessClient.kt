@@ -198,7 +198,8 @@ class VlessClient(
             useTls = profile.security == "tls",
             path = profile.path.ifBlank { "/" },
             hostHeader = profile.host,
-            sni = profile.sni
+            sni = profile.sni,
+            connectTimeoutMs = WsTransport.FRONT_CONNECT_TIMEOUT_MS
         )
     }
 

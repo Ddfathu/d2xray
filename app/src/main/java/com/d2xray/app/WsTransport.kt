@@ -67,7 +67,7 @@ class WsTransport(
         // before failing — per flow, since non-mux opens a WS per flow.
         // IPv4-first with a shorter per-address cap turns a dead family
         // into a fast fall-through to the working one.
-        val resolved = InetAddress.getAllByName(host).toList()
+        val resolved = resolveCached(host)
         val ordered = resolved.sortedBy { if (it is Inet4Address) 0 else 1 }
         val perAddressTimeout = if (ordered.size > 1) 5_000 else connectTimeoutMs
         var connected: Socket? = null
@@ -95,6 +95,7 @@ class WsTransport(
             try {
                 candidate.connect(InetSocketAddress(addr, port), perAddressTimeout)
                 connected = candidate
+                noteConnected(host, addr)
                 break
             } catch (e: Exception) {
                 lastError = e
@@ -356,6 +357,17 @@ class WsTransport(
 
     companion object {
         /**
+         * v0.4.31: connect/handshake budget for proxy front connections.
+         * It was effectively ~10 s (the WsTransport default), so a dead
+         * bug front burned a full flow lifetime before the dial failed
+         * (the user's flows died at umur=10s). 5 s makes front failover
+         * (FrontFailover.kt) fast. This bounds ONLY connect + TLS + the
+         * WS upgrade read — WsTransport restores the data-phase read
+         * timeout once the tunnel is established.
+         */
+        const val FRONT_CONNECT_TIMEOUT_MS = 5_000
+
+        /**
          * Optional hook invoked on every new plain socket BEFORE connect()
          * (for TLS sockets this is the underlying socket of the SSLSocket).
          * D2VpnService installs VpnService.protect() here; null on the JVM
@@ -375,5 +387,62 @@ class WsTransport(
          */
         @Volatile
         var onProtectFailure: (() -> Unit)? = null
+
+        /**
+         * Fired when a dial connects on an address that differs from the
+         * last one reported for that host. D2VpnService turns it into a
+         * "DNS host -> ip" log line, so a bug-domain profile shows exactly
+         * which IP the resolver landed on (an IP-literal profile never
+         * changes, so it stays silent).
+         */
+        @Volatile
+        var onResolved: ((String, InetAddress) -> Unit)? = null
+
+        // ---- Session DNS cache -------------------------------------------
+        // A domain dial target (a bug front like api.quipper.com) used to
+        // be re-resolved on EVERY dial: every mux rotation, every LB
+        // probe, every reconnect called InetAddress.getAllByName again —
+        // unbounded, on whatever resolver path the phone hands the app
+        // once the TUN is up. When that path stalls, the dial hangs
+        // forever with no error and no log: the VPN looks connected, the
+        // ping (an already-open path) stays green, and no new flow ever
+        // establishes — exactly the user's "konek, ping ijo, gak bisa
+        // internetan" with a domain bug, while an IP bug (no resolution
+        // at all) ran fine. Now: resolve ONCE, cache for 5 minutes,
+        // bound every fresh lookup to 6 s, and fall back to the stale
+        // answer when a refresh fails.
+        private val dnsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<List<InetAddress>, Long>>()
+        private val lastConnectedByHost = java.util.concurrent.ConcurrentHashMap<String, String>()
+        private val resolveExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
+            Thread(r, "d2-dns").apply { isDaemon = true }
+        }
+        private const val DNS_TTL_MS = 300_000L
+        private const val DNS_TIMEOUT_MS = 6_000L
+
+        internal fun resolveCached(host: String): List<InetAddress> {
+            val now = System.currentTimeMillis()
+            val hit = dnsCache[host]
+            if (hit != null && now - hit.second < DNS_TTL_MS) return hit.first
+            val fresh = try {
+                resolveExecutor.submit<List<InetAddress>> {
+                    InetAddress.getAllByName(host).toList()
+                }.get(DNS_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (t: Throwable) {
+                null
+            }
+            if (!fresh.isNullOrEmpty()) {
+                dnsCache[host] = fresh to now
+                return fresh
+            }
+            if (hit != null) return hit.first // a stale answer beats a hang
+            throw IOException("cannot resolve $host")
+        }
+
+        internal fun noteConnected(host: String, addr: InetAddress) {
+            val text = addr.hostAddress ?: return
+            if (lastConnectedByHost.put(host, text) != text) {
+                try { onResolved?.invoke(host, addr) } catch (t: Throwable) { /* ignore */ }
+            }
+        }
     }
 }

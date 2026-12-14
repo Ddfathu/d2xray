@@ -37,8 +37,9 @@ data class Profile(
     var dnsttDomain: String = "", // network == "dnstt" (vless): tunnel NS domain; blank = profile address
     var dnsttResolvers: String = "8.8.8.8:53", // dnstt: resolver endpoint(s) the DNS queries are sent to (first entry used)
     var dnsttTransport: String = "udp", // dnstt: udp | tcp | tls | http — how queries reach the resolver
-    var dnsttQtype: String = "TXT", // dnstt: TXT | SPF (SPF = type 99, TXT wire codec)
+    var dnsttQtype: String = "TXT", // dnstt: any of the 40 fork QTypes (see DnsttQTypes; name string)
     var dnsttPubKey: String = "", // dnstt: server Noise pubkey, 64 hex chars; blank = keyless mode
+    var sshUser: String = "dd", // sshcf only: SSH username (credential = password)
     var engine: String = "kotlin", // RETIRED (v0.4.6 removed the Mihomo binary): kept only so old profile JSON still parses
     var mihomoConfig: String = "", // RETIRED with the Mihomo engine; unused, kept for JSON compat
     var rawLink: String = ""
@@ -83,6 +84,7 @@ data class Profile(
         o.put("dnsttTransport", dnsttTransport)
         o.put("dnsttQtype", dnsttQtype)
         o.put("dnsttPubKey", dnsttPubKey)
+        o.put("sshUser", sshUser)
         o.put("engine", engine)
         o.put("mihomoConfig", mihomoConfig)
         o.put("rawLink", rawLink)
@@ -123,6 +125,7 @@ data class Profile(
             dnsttTransport = o.optString("dnsttTransport", "udp"),
             dnsttQtype = o.optString("dnsttQtype", "TXT"),
             dnsttPubKey = o.optString("dnsttPubKey"),
+            sshUser = o.optString("sshUser", "dd"),
             engine = o.optString("engine", "kotlin"),
             mihomoConfig = o.optString("mihomoConfig"),
             rawLink = o.optString("rawLink")

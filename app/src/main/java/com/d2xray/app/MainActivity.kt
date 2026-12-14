@@ -386,7 +386,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 logFilterLb = false
                 styleFilterButtons()
-                refreshLog()
+                refreshLog(force = true)
             }
         }
         filterRow.addView(allBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -395,7 +395,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 logFilterLb = true
                 styleFilterButtons()
-                refreshLog()
+                refreshLog(force = true)
             }
         }
         filterRow.addView(lbBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -418,7 +418,7 @@ class MainActivity : Activity() {
             text = "HAPUS LOG"
             setOnClickListener {
                 D2Log.clear()
-                refreshLog()
+                refreshLog(force = true)
                 Toast.makeText(this@MainActivity, "Log dihapus", Toast.LENGTH_SHORT).show()
             }
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -430,7 +430,7 @@ class MainActivity : Activity() {
         }
         row2.addView(Button(this).apply {
             text = "REFRESH"
-            setOnClickListener { refreshLog() }
+            setOnClickListener { refreshLog(force = true) }
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         row2.addView(Button(this).apply {
             text = "KE BAWAH"
@@ -442,6 +442,11 @@ class MainActivity : Activity() {
             textSize = 11f
             setTextColor(COLOR_TEXT)
             typeface = Typeface.MONOSPACE
+            // v0.4.30: let the user long-press and drag the selection
+            // handles to copy PART of the log (SALIN LOG copies all of
+            // it, which is too long to paste comfortably). refreshLog()
+            // protects an active selection from the 1 s auto-refresh.
+            setTextIsSelectable(true)
         }
         logScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -603,8 +608,21 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refreshLog() {
+    /**
+     * Repaints the LOG page. [force] is for explicit user actions
+     * (filter buttons, HAPUS, REFRESH); the periodic ticker calls with
+     * force=false and is then subject to two v0.4.30 guards:
+     *  - an active text selection is never disturbed (replacing the
+     *    text would clear it, and the user is mid-copy), and
+     *  - auto-scroll to the newest line happens only when the user is
+     *    already at (or near) the bottom — a user who scrolled up to
+     *    read older lines keeps their position while new lines append
+     *    (before, every tick yanked the view back to the bottom, so
+     *    the log could not be scrolled up at all).
+     */
+    private fun refreshLog(force: Boolean = false) {
         if (!::logView.isInitialized) return
+        if (!force && logView.hasSelection()) return
         val allLines = D2Log.lines()
         val lines = if (logFilterLb) {
             allLines.filter {
@@ -631,8 +649,20 @@ class MainActivity : Activity() {
                 lines.joinToString("\n")
             }
         )
-        logView.text = sb.toString()
-        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        val newText = sb.toString()
+        // Nothing changed since the last paint: touching the TextView
+        // anyway would clear an in-progress selection for no gain.
+        if (newText == logView.text.toString()) return
+        // Decide BEFORE the text grows whether the user is following
+        // the tail. Scrolled-up readers keep their position; only
+        // tail-followers get the auto-scroll to the newest line.
+        val contentH = logView.height
+        val atBottom = contentH <= logScroll.height ||
+            logScroll.scrollY + logScroll.height >= contentH - dp(64)
+        logView.text = newText
+        if (atBottom) {
+            logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 
     override fun onResume() {
@@ -767,7 +797,11 @@ class MainActivity : Activity() {
     }
 
     private fun startVpn() {
-        startService(Intent(this, D2VpnService::class.java))
+        // Foreground service (minSdk 26): a plain startService can be
+        // killed / refused startForeground on Android 12+ once the
+        // app leaves the foreground — one of the intermittent
+        // connect errors. The service calls startForeground at once.
+        startForegroundService(Intent(this, D2VpnService::class.java))
         refreshHandler.postDelayed({ refreshStatus() }, 400)
     }
 

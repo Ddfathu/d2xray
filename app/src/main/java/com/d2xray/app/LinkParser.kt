@@ -149,7 +149,8 @@ object LinkParser {
                 "udp"
             },
             dnsttQtype = if (isDnstt) {
-                (q["qtype"] ?: q["qType"] ?: "TXT").uppercase().let { if (it == "SPF") "SPF" else "TXT" }
+                (q["qtype"] ?: q["qType"] ?: "TXT").uppercase()
+                    .let { if (DnsttQTypes.info(it) != null) it else "TXT" }
             } else {
                 "TXT"
             },
