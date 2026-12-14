@@ -99,9 +99,7 @@ class ProfileDialer(
      *  restarted the failure episode every attempt and the
      *  configured delay never accumulated. */
     private val airplaneDirectTrigger: AirplaneDirectTrigger =
-        AirplaneDirectTrigger(),
-    /** v0.4.42: nativeLibraryDir for embedded cloudflared (sshcf). */
-    private val nativeLibDir: String = ""
+        AirplaneDirectTrigger()
 ) : ProxyDialer {
 
     private val muxLock = Object()
@@ -1215,21 +1213,9 @@ class ProfileDialer(
         }
     }
 
-    private var sshCf: SshCfSession? = null
     private var sshStunnel: SshStunnelSession? = null
-    private fun sshCfSession(): SshCfSession {
-        sshCf?.let { return it }
-        val s = SshCfSession(profile, nativeLibDir, log)
-        sshCf = s
-        return s
-    }
 
     private fun openTcpInner(host: String, port: Int, firstPayload: ByteArray): DuplexStream {
-        if (profile.protocol == "sshcf") {
-            val stream = sshCfSession().openStream(host, port)
-            if (firstPayload.isNotEmpty()) stream.send(firstPayload)
-            return stream
-        }
         if (profile.protocol == "sshstunnel") {
             val session = sshStunnel ?: SshStunnelSession(profile, log).also { sshStunnel = it }
             val stream = session.openStream(host, port)
@@ -1451,7 +1437,7 @@ class ProfileDialer(
     }
 
     override fun openUdpChannel(): UdpChannel {
-        if (profile.protocol == "sshcf" || profile.protocol == "sshstunnel") {
+        if (profile.protocol == "sshstunnel") {
             return sshDnsUdpChannel()
         }
         if (profile.network == "dnstt") {
@@ -1565,8 +1551,6 @@ class ProfileDialer(
 
     override fun close() {
         dialerClosed = true
-        try { sshCf?.close() } catch (t: Throwable) {}
-        sshCf = null
         try { sshStunnel?.close() } catch (t: Throwable) {}
         sshStunnel = null
         try { sshDnsExecutor.shutdownNow() } catch (t: Throwable) {}

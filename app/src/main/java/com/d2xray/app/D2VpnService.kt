@@ -270,19 +270,6 @@ class D2VpnService : VpnService() {
         private const val PRESET_OLD_RESOLVER = "52.63.177.154:53"
         private const val PRESET_DOMAIN = "slow.dfathu.com"
 
-        private const val KEY_PRESET_SSHCF_SEEDED = "preset_sshcf_seeded_v1"
-        fun presetSshCfProfile(): Profile = Profile(
-            name = "SSH Cloudflare (Altare)",
-            protocol = "sshcf",
-            address = "ssh-tcp.dfathu.com",
-            port = 443,
-            credential = "dd",
-            sshUser = "dd",
-            network = "tcp",
-            security = "tls",
-            sni = "ssh-tcp.dfathu.com"
-        )
-
         private const val KEY_PRESET_SSHSTUNNEL_SEEDED = "preset_sshstunnel_seeded_v1"
         fun presetSshStunnelProfile(): Profile = Profile(
             name = "SSH Stunnel Altare",
@@ -376,12 +363,10 @@ class D2VpnService : VpnService() {
                     if (migratePresetV2(list)) saveProfiles(context, list)
                     prefs.edit().putBoolean(KEY_PRESET_MIGRATED_V2, true).apply()
                 }
-                if (!prefs.getBoolean(KEY_PRESET_SSHCF_SEEDED, false)) {
-                    if (list.none { it.protocol == "sshcf" }) {
-                        list.add(presetSshCfProfile())
-                        saveProfiles(context, list)
-                    }
-                    prefs.edit().putBoolean(KEY_PRESET_SSHCF_SEEDED, true).apply()
+                // v0.4.45: SSH-Cloudflare mode removed — drop any
+                // leftover sshcf profiles so they can't be selected.
+                if (list.removeAll { it.protocol == "sshcf" }) {
+                    saveProfiles(context, list)
                 }
                 if (!prefs.getBoolean(KEY_PRESET_SSHSTUNNEL_SEEDED, false)) {
                     if (list.none { it.protocol == "sshstunnel" }) {
@@ -644,7 +629,7 @@ class D2VpnService : VpnService() {
                     // v0.4.31: inner dialers get the log too, so their
                     // bug-front failover lines ("Pintu depan … pindah",
                     // "Pintu yang jalan: …") reach the user-visible log.
-                    innerFactory = { p -> ProfileDialer(p, log = { line -> D2Log.add(line) }, operatorResolvers = { DnsDetect.detect(this@D2VpnService).map { it.endpoint } }, airplaneRecovery = airplaneRecovery, airplaneTriggerMode = { D2Settings.airplaneTriggerMode(this@D2VpnService) }, airplaneDirectDelaySec = { D2Settings.airplaneDirectDelaySec(this@D2VpnService) }, airplaneDirectTrigger = airplaneDirectTrigger, nativeLibDir = applicationInfo.nativeLibraryDir) },
+                    innerFactory = { p -> ProfileDialer(p, log = { line -> D2Log.add(line) }, operatorResolvers = { DnsDetect.detect(this@D2VpnService).map { it.endpoint } }, airplaneRecovery = airplaneRecovery, airplaneTriggerMode = { D2Settings.airplaneTriggerMode(this@D2VpnService) }, airplaneDirectDelaySec = { D2Settings.airplaneDirectDelaySec(this@D2VpnService) }, airplaneDirectTrigger = airplaneDirectTrigger) },
                     log = { line -> D2Log.add(line) },
                     initialDead = initialDead,
                     onDeadHost = { host, ts ->
@@ -655,7 +640,7 @@ class D2VpnService : VpnService() {
                     }
                 )
             } else {
-                ProfileDialer(profile, log = { line -> D2Log.add(line) }, operatorResolvers = { DnsDetect.detect(this@D2VpnService).map { it.endpoint } }, airplaneRecovery = airplaneRecovery, airplaneTriggerMode = { D2Settings.airplaneTriggerMode(this@D2VpnService) }, airplaneDirectDelaySec = { D2Settings.airplaneDirectDelaySec(this@D2VpnService) }, airplaneDirectTrigger = airplaneDirectTrigger, nativeLibDir = applicationInfo.nativeLibraryDir)
+                ProfileDialer(profile, log = { line -> D2Log.add(line) }, operatorResolvers = { DnsDetect.detect(this@D2VpnService).map { it.endpoint } }, airplaneRecovery = airplaneRecovery, airplaneTriggerMode = { D2Settings.airplaneTriggerMode(this@D2VpnService) }, airplaneDirectDelaySec = { D2Settings.airplaneDirectDelaySec(this@D2VpnService) }, airplaneDirectTrigger = airplaneDirectTrigger)
             }
 
             dialerRef = dialer
@@ -705,7 +690,7 @@ class D2VpnService : VpnService() {
                 // YouTube stalls on UDP/443 instead of falling back. Either
                 // way, non-DNS UDP gets an instant ICMP unreachable so apps
                 // fall back to the proven TCP path.
-                fastFailNonDnsUdp = profile.isCloudflareLb() || profile.network == "dnstt" || profile.protocol == "sshcf" || profile.protocol == "sshstunnel",
+                fastFailNonDnsUdp = profile.isCloudflareLb() || profile.network == "dnstt" || profile.protocol == "sshstunnel",
                 rejectUdp443 = D2Settings.rejectUdp443(this@D2VpnService),
                 tunMtu = D2Settings.tunMtu(this@D2VpnService),
                 emitPacket = { packet ->

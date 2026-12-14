@@ -39,7 +39,7 @@ data class Profile(
     var dnsttTransport: String = "udp", // dnstt: udp | tcp | tls | http — how queries reach the resolver
     var dnsttQtype: String = "TXT", // dnstt: any of the 40 fork QTypes (see DnsttQTypes; name string)
     var dnsttPubKey: String = "", // dnstt: server Noise pubkey, 64 hex chars; blank = keyless mode
-    var sshUser: String = "dd", // sshcf only: SSH username (credential = password)
+    var sshUser: String = "dd", // sshstunnel only: SSH username (credential = password)
     var engine: String = "kotlin", // RETIRED (v0.4.6 removed the Mihomo binary): kept only so old profile JSON still parses
     var mihomoConfig: String = "", // RETIRED with the Mihomo engine; unused, kept for JSON compat
     var rawLink: String = ""
